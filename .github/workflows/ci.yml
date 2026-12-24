@@ -29,8 +29,10 @@ jobs:
       - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
       - name: Compare the committed bindings with generated ones
         run: |
+          out_dir=$(cargo check --workspace --all-features --locked --message-format=json |
+            jq -r 'select(.reason == "build-script-executed" and (.package_id | contains("litehtml-sys"))) | .out_dir')
           diff <(rustfmt --edition 2021 < litehtml-sys/src/bindings.rs) \
-            <(rustfmt --edition 2021 < target/debug/build/litehtml-sys-*/out/bindings.rs)
+            <(rustfmt --edition 2021 < "$out_dir/bindings.rs")
 
   test:
     runs-on: ubuntu-latest
