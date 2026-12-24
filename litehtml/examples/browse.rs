@@ -30,6 +30,9 @@ const SCROLL_EDGE: f32 = 20.0;
 /// Max auto-scroll speed (px/frame).
 const SCROLL_SPEED_MAX: f32 = 12.0;
 
+/// The page sets its own height, so it's limited before allocating a pixmap for it.
+const MAX_PAGE_HEIGHT: u32 = 32_768;
+
 struct BrowseContainer {
     inner: PixbufContainer,
     base_url: Url,
@@ -225,10 +228,18 @@ fn fetch_images(container: &mut BrowseContainer) -> usize {
     count
 }
 
+fn page_height(doc: &litehtml::Document, win_height: u32) -> u32 {
+    (doc.height().ceil() as u32)
+        .min(MAX_PAGE_HEIGHT)
+        .max(win_height)
+}
+
 /// Convert premultiplied RGBA pixels to 0xRRGGBB composited against white.
 fn premul_to_rgb(pixels: &[u8]) -> Vec<u32> {
     pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|px| {
             let (r, g, b, a) = (px[0] as u32, px[1] as u32, px[2] as u32, px[3] as u32);
             let r = (r + (255 * (255 - a) + 127) / 255).min(255);
@@ -358,7 +369,7 @@ fn main() {
                 eprint!("Layout (pass 1)...");
                 let t = Instant::now();
                 let _ = doc.render(width as f32);
-                let h = (doc.height().ceil() as u32).max(win_height);
+                let h = page_height(&doc, win_height);
                 eprintln!(" done ({:.1}s, height={})", t.elapsed().as_secs_f64(), h);
                 h
             } else {
@@ -383,7 +394,7 @@ fn main() {
             .resize_with_scale(width, content_height, scale);
         if let Ok(mut doc) = litehtml::Document::from_html(&html, &mut container, None, None) {
             let _ = doc.render(width as f32);
-            content_height = (doc.height().ceil() as u32).max(win_height);
+            content_height = page_height(&doc, win_height);
             eprintln!(
                 " done ({:.1}s, height={})",
                 t.elapsed().as_secs_f64(),

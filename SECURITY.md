@@ -39,6 +39,16 @@ updated as I work on a fix. Once it's resolved I'm happy to credit you in the
 release notes, or keep you anonymous if you'd rather. Please give me a chance to
 ship a fix before disclosing publicly.
 
+## Untrusted input
+
+The `vendored` build carries patches against crashes, endless loops and excessive memory use in the engine, and the parser, layout and renderer have fixed limits. Memory still grows with the size of the input: 3.6 MB of plain `<p>` tags peak at 2.7 GB. So:
+
+- limit the size of the HTML and CSS you pass in; 1 MB is plenty for email
+- render on a thread with at least 2 MiB of stack (the default for Rust threads, but not for the main thread on Windows)
+- if a failed allocation must not take your application down, render in a separate process with a memory limit
+
+`sanitize_html` isn't an XSS sanitizer. Don't rely on it for HTML that a browser will display.
+
 ## Scope
 
 The Rust code in this repository (the `litehtml` and `litehtml-sys` crates) is

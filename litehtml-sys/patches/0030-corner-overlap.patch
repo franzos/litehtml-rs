@@ -1,0 +1,60 @@
+Each corner was limited to half of the box. CSS shrinks all of them by one factor, and
+only if two of them overlap, so `border-radius: 100px 0 0` works on a box of 100px.
+Upstream master has the bug.
+
+diff --git a/include/litehtml/borders.h b/include/litehtml/borders.h
+index 53f030c1..cac90dab 100644
+--- a/include/litehtml/borders.h
++++ b/include/litehtml/borders.h
+@@ -138,31 +138,28 @@ namespace litehtml
+ 		void fix_values(pixel_t width, pixel_t height)
+ 		{
+ 			fix_values();
+-			pixel_t half_width = width / 2;
+-			pixel_t half_height = height / 2;
+-			auto fix_one = [&](pixel_t& radii_x, pixel_t& radii_y)
++			// https://www.w3.org/TR/css-backgrounds-3/#corner-overlap
++			pixel_t factor = 1;
++			auto fit = [&](pixel_t side, pixel_t radii)
+ 				{
+-					pixel_t factor = std::min(half_width / radii_x, half_height / radii_y);
+-					radii_x *= factor;
+-					radii_y *= factor;
++					if(radii > side)
++					{
++						factor = std::min(factor, side / radii);
++					}
+ 				};
+-
+-			if(top_left_x > half_width || top_left_y > half_height)
+-			{
+-				fix_one(top_left_x, top_left_y);
+-			}
+-			if(top_right_x > half_width || top_right_y > half_height)
+-			{
+-				fix_one(top_right_x, top_right_y);
+-			}
+-			if(bottom_right_x > half_width || bottom_right_y > half_height)
+-			{
+-				fix_one(bottom_right_x, bottom_right_y);
+-			}
+-			if(bottom_left_x > half_width || bottom_left_y > half_height)
+-			{
+-				fix_one(bottom_left_x, bottom_left_y);
+-			}
++			fit(width, top_left_x + top_right_x);
++			fit(width, bottom_left_x + bottom_right_x);
++			fit(height, top_left_y + bottom_left_y);
++			fit(height, top_right_y + bottom_right_y);
++
++			top_left_x *= factor;
++			top_left_y *= factor;
++			top_right_x *= factor;
++			top_right_y *= factor;
++			bottom_right_x *= factor;
++			bottom_right_y *= factor;
++			bottom_left_x *= factor;
++			bottom_left_y *= factor;
+ 		}
+ 	};
+ 

@@ -1,0 +1,71 @@
+List numbers were drawn with the text decoration of their item.
+Upstream master has the bug.
+
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index b545e41..ed145fe 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -7,6 +7,7 @@
+ #include "borders.h"
+ #include "css_offsets.h"
+ #include "background.h"
++#include "font_description.h"
+ 
+ namespace litehtml
+ {
+@@ -245,6 +246,7 @@ namespace litehtml
+ 		void set_font_size(pixel_t mFontSize);
+ 
+ 		uint_ptr get_font() const;
++		font_description get_font_description() const;
+ 		void set_font(uint_ptr mFont);
+ 
+ 		const font_metrics& get_font_metrics() const;
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 55f533b..047905e 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -433,9 +433,14 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+ 		}
+ 	}
+ 
++	m_font = doc->get_font(get_font_description(), &m_font_metrics);
++}
++
++litehtml::font_description litehtml::css_properties::get_font_description() const
++{
+ 	font_description descr;
+ 	descr.family 				= m_font_family;
+-	descr.size					= std::round(font_size);
++	descr.size					= std::round(get_font_size());
+ 	descr.style					= m_font_style;
+ 	descr.weight				= (int) m_font_weight.val();
+ 	descr.decoration_line		= m_text_decoration_line;
+@@ -445,8 +450,7 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+ 	descr.emphasis_style		= m_text_emphasis_style;
+ 	descr.emphasis_color		= m_text_emphasis_color;
+ 	descr.emphasis_position		= m_text_emphasis_position;
+-
+-	m_font = doc->get_font(descr, &m_font_metrics);
++	return descr;
+ }
+ 
+ void litehtml::css_properties::compute_background(const html_tag* el, const document::ptr& doc)
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index d793f12..64c5223 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -1218,6 +1218,13 @@ void litehtml::html_tag::draw_list_marker( uint_ptr hdc, const position& pos, co
+ 	lm.color        = css().get_color();
+ 	lm.marker_type  = css().get_list_style_type();
+ 	lm.font         = css().get_font();
++	if(css().get_text_decoration_line() != text_decoration_line_none)
++	{
++		// text-decoration doesn't apply to markers
++		auto descr = css().get_font_description();
++		descr.decoration_line = text_decoration_line_none;
++		lm.font = get_document()->get_font(descr, nullptr);
++	}
+ 
+ 	if (css().get_list_style_type() >= list_style_type_armenian)
+ 	{

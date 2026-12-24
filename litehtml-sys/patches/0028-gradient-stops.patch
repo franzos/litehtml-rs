@@ -1,0 +1,130 @@
+Color stops got wrong offsets if one was placed at or before 0, or between others without
+a position, and `circle 30px` had a vertical radius of 0. Upstream master has all but the
+stops before 0.
+
+diff --git a/src/background.cpp b/src/background.cpp
+--- a/src/background.cpp
++++ b/src/background.cpp
+@@ -548,6 +548,9 @@
+ 	if(!m_image[idx].m_gradient.radial_radius_y.is_predefined())
+ 	{
+ 		ret->radius.y = (float) m_image[idx].m_gradient.radial_radius_y.calc_percent(layer.origin_box.height);
++	} else if(m_image[idx].m_gradient.radial_shape == radial_shape_circle)
++	{
++		ret->radius.y = ret->radius.x;
+ 	}
+ 
+ 	if(ret->prepare_color_points(ret->radius.x, m_image[idx].m_gradient.m_type, m_image[idx].m_gradient.m_colors))
+@@ -821,7 +824,8 @@
+ 	{
+ 		return false;
+ 	}
+-	int none_units = 0;
++	// Stops without a position. An offset of 0 doesn't tell, a stop may be placed there.
++	std::vector<bool> unset;
+ 	bool has_transparent = false;
+ 	for(const auto& item : colors)
+ 	{
+@@ -842,17 +846,16 @@
+ 		if (item.length)
+ 		{
+ 			color_points.emplace_back(normalize_length(*item.length, line_len), item.color);
++			unset.push_back(false);
+ 		}
+ 		else if (item.angle)
+ 		{
+ 			color_points.emplace_back(*item.angle / 360, item.color);
++			unset.push_back(false);
+ 		}
+ 		else
+ 		{
+-			if (!color_points.empty())
+-			{
+-				none_units++;
+-			}
++			unset.push_back(!color_points.empty());
+ 			color_points.emplace_back(0.0f, item.color);
+ 		}
+ 	}
+@@ -861,56 +864,45 @@
+ 		return false;
+ 	}
+ 
++	if(unset.back())
++	{
++		color_points.back().offset = 1;
++		unset.back() = false;
++	}
+ 	if(!repeating)
+ 	{
+ 		// Add color point with offset 0 if not exists
+-		if(color_points[0].offset != 0)
++		if(color_points[0].offset > 0)
+ 		{
+ 			color_points.emplace(color_points.begin(), 0.0f, color_points[0].color);
++			unset.insert(unset.begin(), false);
+ 		}
+ 		// Add color point with offset 1.0 if not exists
+ 		if (color_points.back().offset < 1)
+ 		{
+-			if (color_points.back().offset == 0)
+-			{
+-				color_points.back().offset = 1;
+-				none_units--;
+-			} else
+-			{
+-				color_points.emplace_back(1.0f, color_points.back().color);
+-			}
+-		}
+-	} else
+-	{
+-		// Add color point with offset 1.0 if not exists
+-		if (color_points.back().offset == 0)
+-		{
+-			color_points.back().offset = 1;
+-			none_units--;
++			color_points.emplace_back(1.0f, color_points.back().color);
++			unset.push_back(false);
+ 		}
+ 	}
+ 
+-	if(none_units > 0)
++	size_t i = 1;
++	while(i < color_points.size())
+ 	{
+-		size_t i = 1;
+-		while(i < color_points.size())
++		const float prev = color_points[i - 1].offset;
++		if(!unset[i])
+ 		{
+-			if(color_points[i].offset != 0)
+-			{
+-				i++;
+-				continue;
+-			}
+-			// Find next defined offset
+-			size_t j = i + 1;
+-			while (color_points[j].offset == 0) j++;
+-			size_t num = j - i;
+-			float sum = color_points[i - 1].offset + color_points[j].offset;
+-			float offset = sum / (float) (num + 1);
+-			while(i < j)
+-			{
+-				color_points[i].offset = color_points[i - 1].offset + offset;
+-				i++;
+-			}
++			color_points[i].offset = std::max(color_points[i].offset, prev);
++			i++;
++			continue;
++		}
++		// Find next defined offset, the last one always is
++		size_t j = i + 1;
++		while (unset[j]) j++;
++		const float step = (std::max(color_points[j].offset, prev) - prev) / (float) (j - i + 1);
++		while(i < j)
++		{
++			color_points[i].offset = color_points[i - 1].offset + step;
++			i++;
+ 		}
+ 	}
+ 

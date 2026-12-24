@@ -8,9 +8,15 @@
 #include "litehtml_c.h"
 #include <litehtml.h>
 #include <litehtml/render_item.h>
+#include <algorithm>
 #include <cstring>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <type_traits>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 /* --------------------------------------------------------------------------
  * Static assertions for types passed through opaque C pointers via
@@ -235,12 +241,23 @@ public:
     /* -- create_font -- */
     litehtml::uint_ptr create_font(
         const litehtml::font_description& descr,
-        const litehtml::document* /*doc*/,
+        const litehtml::document* doc,
         litehtml::font_metrics* fm) override
     {
         if (!vtable->create_font) return 0;
 
-        auto* fd = reinterpret_cast<const lh_font_description_t*>(&descr);
+        litehtml::font_description px_descr = descr;
+        auto& thickness = px_descr.decoration_thickness;
+        if (!thickness.is_predefined())
+        {
+            // The font isn't measured yet, so ex and ch are half its size.
+            litehtml::font_metrics metrics;
+            metrics.font_size = descr.size;
+            metrics.x_height = metrics.ch_width = descr.size / 2;
+            thickness.set_value(doc->to_pixels(thickness, metrics, descr.size), litehtml::css_units_px);
+        }
+
+        auto* fd = reinterpret_cast<const lh_font_description_t*>(&px_descr);
         lh_font_metrics_t c_fm = {};
 
         litehtml::uint_ptr result = vtable->create_font(user_data, fd, &c_fm);
@@ -452,7 +469,7 @@ public:
             user_data,
             text.c_str(),
             static_cast<int>(tt),
-            [](void* ctx, const char* r) {
+            [](void* ctx, const char* r) noexcept {
                 auto* p = static_cast<litehtml::string*>(ctx);
                 *p = r ? r : "";
             },
@@ -473,7 +490,7 @@ public:
         litehtml::string new_baseurl;
         litehtml::string* baseurl_ptr = &new_baseurl;
 
-        auto set_string = [](void* ctx, const char* r) {
+        auto set_string = [](void* ctx, const char* r) noexcept {
             auto* p = static_cast<litehtml::string*>(ctx);
             *p = r ? r : "";
         };
@@ -549,7 +566,7 @@ public:
 
         vtable->get_language(
             user_data,
-            [](void* c, const char* lang, const char* cult) {
+            [](void* c, const char* lang, const char* cult) noexcept {
                 auto* lc = static_cast<LangCtx*>(c);
                 *lc->lang = lang ? lang : "";
                 *lc->cult = cult ? cult : "";
@@ -1186,7 +1203,8 @@ lh_document_t* lh_document_create_from_string(
     try {
         if (!html || !vtable) return nullptr;
 
-        auto* container = new CDocumentContainer(vtable, user_data);
+        // Declared before the document, whose destructor calls into the container.
+        auto container = std::make_unique<CDocumentContainer>(vtable, user_data);
 
         // litehtml's built-in master.css omits the HTML spec's `table` text-align
         // reset, so `<td align>` (mapped to an inherited text-align) leaks into
@@ -1197,17 +1215,16 @@ lh_document_t* lh_document_create_from_string(
             : (std::string(litehtml::master_css) + "\ntable { text-align: left; }\n");
         std::string user   = user_styles ? user_styles : "";
 
-        litehtml::document::ptr doc =
-            litehtml::document::createFromString(html, container, master, user);
+        litehtml::document::ptr doc = litehtml::document::createFromString(
+            litehtml::estring(html, litehtml::encoding::utf_8,
+                              litehtml::confidence::certain),
+            container.get(), master, user);
 
-        if (!doc) {
-            delete container;
-            return nullptr;
-        }
+        if (!doc) return nullptr;
 
         auto* internal    = new lh_document_internal;
         internal->doc       = doc;
-        internal->container = container;
+        internal->container = container.release();
 
         return reinterpret_cast<lh_document_t*>(internal);
     } catch (...) {
@@ -1303,12 +1320,25 @@ void lh_document_add_stylesheet(lh_document_t* doc,
             mq = std::make_shared<litehtml::media_query_list_list>();
             mq->add(mq_list);
         }
+        // The engine only instantiates this template for strings and token vectors.
         stylesheet.parse_css_stylesheet(
-            css_text,
+            std::string(css_text),
             baseurl ? baseurl : "",
             internal->doc,
             mq);
         stylesheet.sort_selectors();
+
+        litehtml::media_features features;
+        internal->container->get_media_features(features);
+        // Selectors of one @media block share a list; evaluating it per selector is quadratic.
+        std::unordered_set<litehtml::media_query_list_list*> evaluated;
+        auto evaluate = [&](const litehtml::media_query_list_list::ptr& list) {
+            if (list && evaluated.insert(list.get()).second)
+                list->apply_media_features(features);
+        };
+        evaluate(mq);
+        for (const auto& selector : stylesheet.selectors())
+            evaluate(selector->m_media_query);
 
         auto root = internal->doc->root();
         if (root) {
@@ -1533,6 +1563,68 @@ void lh_element_get_text(lh_element_t* el,
         elem->get_text(text);
         cb(ctx, text.c_str());
     } catch (...) {
+    }
+}
+
+lh_element_owner_t* lh_element_ref(lh_element_t* el)
+{
+    try {
+        if (!el) return nullptr;
+        auto* elem = reinterpret_cast<litehtml::element*>(el);
+        return reinterpret_cast<lh_element_owner_t*>(
+            new litehtml::element::ptr(elem->shared_from_this()));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void lh_element_unref(lh_element_owner_t* owner)
+{
+    try {
+        delete reinterpret_cast<litehtml::element::ptr*>(owner);
+    } catch (...) {
+    }
+}
+
+int lh_element_walk_text(lh_element_t* first,
+                         lh_element_t* last,
+                         lh_element_callback cb,
+                         void* ctx)
+{
+    try {
+        if (!first || !last || !cb) return 0;
+        auto* el  = reinterpret_cast<litehtml::element*>(first);
+        auto* end = reinterpret_cast<litehtml::element*>(last);
+
+        // Siblings left to visit on every level, outermost first
+        using sibling = litehtml::elements_list::const_iterator;
+        std::vector<std::pair<sibling, sibling>> levels;
+        auto* top = el;
+        while (auto parent = top->parent()) {
+            const auto& kids = parent->children();
+            auto it = std::find_if(kids.begin(), kids.end(),
+                [top](const litehtml::element::ptr& kid) { return kid.get() == top; });
+            // A replaced ::before still points at its old parent.
+            if (it == kids.end()) return 0;
+            levels.emplace_back(std::next(it), kids.end());
+            top = parent.get();
+        }
+        auto doc = top->get_document();
+        if (!doc || doc->root().get() != top) return 0;
+        std::reverse(levels.begin(), levels.end());
+
+        for (;;) {
+            if (el->is_text()) cb(ctx, reinterpret_cast<lh_element_t*>(el));
+            if (el == end) return 1;
+            levels.emplace_back(el->children().begin(), el->children().end());
+            while (levels.back().first == levels.back().second) {
+                levels.pop_back();
+                if (levels.empty()) return 0;
+            }
+            el = (levels.back().first++)->get();
+        }
+    } catch (...) {
+        return 0;
     }
 }
 

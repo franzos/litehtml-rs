@@ -304,6 +304,9 @@ typedef struct lh_container_vtable {
 /* Element handle -- borrowed pointer, valid while the parent document is alive */
 typedef struct lh_element lh_element_t;
 
+/* Counted reference that keeps an element alive, independent of its document */
+typedef struct lh_element_owner lh_element_owner_t;
+
 /* --------------------------------------------------------------------------
  * Document lifecycle
  * -------------------------------------------------------------------------- */
@@ -365,6 +368,19 @@ void lh_element_get_placement(lh_element_t* el, lh_position_t* pos);
 /* Get the element's recursive text content via callback. */
 void lh_element_get_text(lh_element_t* el,
                          void (*cb)(void* ctx, const char* text),
+                         void* ctx);
+
+/* Keep an element alive until lh_element_unref(). Returns NULL if el is NULL or on error. */
+lh_element_owner_t* lh_element_ref(lh_element_t* el);
+void lh_element_unref(lh_element_owner_t* owner);
+
+/* Call cb for each text node from first to last in document order, both included.
+   Returns 1 if last was reached. Returns 0 if last comes before first or either one
+   is no longer part of its document; cb may have been called by then. */
+typedef void (*lh_element_callback)(void* ctx, lh_element_t* el);
+int lh_element_walk_text(lh_element_t* first,
+                         lh_element_t* last,
+                         lh_element_callback cb,
                          void* ctx);
 
 /* Hit testing: find the deepest element at document coordinates (x, y). */

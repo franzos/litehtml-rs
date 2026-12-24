@@ -1,0 +1,25 @@
+_s() returns a reference that another thread invalidates when it adds a name and
+the vector grows. std::deque keeps its elements in place.
+Not on upstream master.
+
+diff --git a/src/string_id.cpp b/src/string_id.cpp
+index d197d24..02d8533 100644
+--- a/src/string_id.cpp
++++ b/src/string_id.cpp
+@@ -1,6 +1,7 @@
+ #include "html.h"
+ #include "string_id.h"
+ #include <cassert>
++#include <deque>
+ 
+ #ifndef LITEHTML_NO_THREADS
+ 	#include <mutex>
+@@ -14,7 +15,7 @@ namespace litehtml
+ {
+ 
+ static std::map<string, string_id> map;
+-static std::vector<string> array;
++static std::deque<string> array; // growing it keeps the references that _s() returns valid
+ 
+ static int init()
+ {

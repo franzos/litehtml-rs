@@ -1,0 +1,182 @@
+Flex auto margins, stretched flex lines and percentage columns hand out leftover
+space in steps of 1px, which never ends once a size is too large for a float to
+change by 1. Computes the same shares directly.
+Upstream master fixes the auto margins, with a different split, but not the others.
+
+diff --git a/src/flex_line.cpp b/src/flex_line.cpp
+index 185ea92..9693139 100644
+--- a/src/flex_line.cpp
++++ b/src/flex_line.cpp
+@@ -1,6 +1,7 @@
+ #include "flex_line.h"
+ #include "flex_item.h"
+ #include "types.h"
++#include <cmath>
+ 
+ void litehtml::flex_line::distribute_free_space(pixel_t container_main_size)
+ {
+@@ -289,23 +290,25 @@ bool litehtml::flex_line::distribute_main_auto_margins(pixel_t free_main_size)
+ 			}
+ 		}
+ 
+-		pixel_t ditribute_step = 1;
+-		while (free_main_size > 0)
++		if(free_main_size > 0)
+ 		{
++			// Whole pixels go to the margins in turn, a leftover fraction adds a pixel to the first margin.
++			const double margins = num_auto_margin_main_start + num_auto_margin_main_end;
++			const double whole = std::floor(free_main_size);
++			const double each = std::floor(whole / margins);
++			double extra = whole - each * margins;
++			double fraction = free_main_size > whole ? 1 : 0;
++			auto grow = [&](def_value<pixel_t>& margin)
++			{
++				if(margin.is_default()) return;
++				margin = (pixel_t) (margin + each + (extra > 0 ? 1 : 0) + fraction);
++				extra--;
++				fraction = 0;
++			};
+ 			for (auto &item: items)
+ 			{
+-				if(!item->auto_margin_main_start.is_default())
+-				{
+-					item->auto_margin_main_start = item->auto_margin_main_start + ditribute_step;
+-					free_main_size -= ditribute_step;
+-					if(free_main_size < ditribute_step) break;
+-				}
+-				if(!item->auto_margin_main_end.is_default())
+-				{
+-					item->auto_margin_main_end = item->auto_margin_main_end + ditribute_step;
+-					free_main_size -= ditribute_step;
+-					if(free_main_size < ditribute_step) break;
+-				}
++				grow(item->auto_margin_main_start);
++				grow(item->auto_margin_main_end);
+ 			}
+ 		}
+ 		return true;
+diff --git a/src/render_flex.cpp b/src/render_flex.cpp
+index 0cb6e5a..a860ed8 100644
+--- a/src/render_flex.cpp
++++ b/src/render_flex.cpp
+@@ -1,6 +1,7 @@
+ #include "types.h"
+ #include "render_flex.h"
+ #include "html_tag.h"
++#include <cmath>
+ 
+ litehtml::rendered_width litehtml::render_item_flex::_render_content(pixel_t x, pixel_t y, bool /*second_pass*/,
+ 																	 const containing_block_context& self_size,
+@@ -138,16 +139,13 @@ litehtml::rendered_width litehtml::render_item_flex::_render_content(pixel_t x,
+ 				free_cross_size -= add;
+ 			}
+ 		}
+-		if(!m_lines.empty())
++		if(free_cross_size > 0)
+ 		{
+-			while (free_cross_size > 0)
++			add = (pixel_t) std::ceil((double) free_cross_size / (double) m_lines.size());
++			for (auto &ln: m_lines)
+ 			{
+-				pixel_t distributeStep = 1;
+-				for (auto &ln: m_lines)
+-				{
+-					ln.cross_size += distributeStep;
+-					free_cross_size -= distributeStep;
+-				}
++				ln.cross_size += add;
++				free_cross_size -= add;
+ 			}
+ 		}
+ 	}
+diff --git a/src/table.cpp b/src/table.cpp
+index 38c29b5..f34f394 100644
+--- a/src/table.cpp
++++ b/src/table.cpp
+@@ -4,6 +4,7 @@
+ #include "render_item.h"
+ #include "types.h"
+ #include <algorithm>
++#include <cmath>
+ 
+ static const size_t max_document_cells = 1000000;
+ 
+@@ -386,39 +387,59 @@ litehtml::pixel_t litehtml::table_grid::calc_table_width(pixel_t block_width, bo
+ 				css_length w;
+ 				w.set_value(m_columns[col].css_width.val() * scale, css_units_percentage);
+ 				m_columns[col].width = w.calc_percent(block_width - fixed_width);
+-				if(m_columns[col].width < m_columns[col].min_width)
++				if(!std::isfinite(m_columns[col].width) || m_columns[col].width < m_columns[col].min_width)
+ 				{
+ 					m_columns[col].width = m_columns[col].min_width;
+ 				}
+ 			}
+ 			cur_width += m_columns[col].width;
+ 		}
+-		// If the table is still too wide shrink columns with % widths
++		// If the table is still too wide shrink columns with % widths, by 1px each in turn
+ 		if(cur_width > block_width)
+ 		{
+-			while(true)
++			std::vector<std::pair<table_column*, double>> columns; // how many times each can shrink
++			std::vector<double> limits;
++			for(auto& column : m_columns)
+ 			{
+-				bool shrunk = false;
+-				for(int col = 0; col < m_cols_count; col++)
++				if(!column.css_width.is_predefined() && column.css_width.units() == css_units_percentage &&
++				   column.width > column.min_width)
+ 				{
+-					if(!m_columns[col].css_width.is_predefined() && m_columns[col].css_width.units() == css_units_percentage)
+-					{
+-						if(m_columns[col].width > m_columns[col].min_width)
+-						{
+-							m_columns[col].width--;
+-							cur_width--;
+-							shrunk = true;
+-							if(cur_width == block_width)
+-							{
+-								break;
+-							}
+-						}
+-					}
++					limits.push_back(std::ceil((double) column.width - column.min_width));
++					columns.emplace_back(&column, limits.back());
+ 				}
+-				if(cur_width == block_width || !shrunk)
++			}
++			std::sort(limits.begin(), limits.end());
++
++			// Whole steps never meet a fractional excess, so every column shrinks to its minimum.
++			double excess = (double) cur_width - block_width;
++			if(excess != std::floor(excess)) excess = INFINITY;
++
++			double rounds = 0;
++			auto shrinkable = (double) limits.size();
++			for(double limit : limits)
++			{
++				double steps = (limit - rounds) * shrinkable;
++				if(steps > excess)
+ 				{
++					double whole = std::floor(excess / shrinkable);
++					rounds += whole;
++					excess -= whole * shrinkable;
+ 					break;
+ 				}
++				excess -= steps;
++				rounds = limit;
++				shrinkable--;
++			}
++			for(auto& column : columns)
++			{
++				double steps = std::min(column.second, rounds);
++				if(column.second > rounds && excess >= 1)
++				{
++					steps++;
++					excess--;
++				}
++				column.first->width = (pixel_t) (column.first->width - steps);
++				cur_width = (pixel_t) (cur_width - steps);
+ 			}
+ 		}
+ 	}

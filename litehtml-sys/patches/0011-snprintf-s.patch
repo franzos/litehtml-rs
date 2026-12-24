@@ -1,0 +1,17 @@
+_snprintf_s() takes the buffer size before _TRUNCATE; the swapped arguments made
+the size (size_t)-1. Windows only.
+Fixed on upstream master, not in v0.10.
+
+diff --git a/include/litehtml/os_types.h b/include/litehtml/os_types.h
+index 7300a49..93426a4 100644
+--- a/include/litehtml/os_types.h
++++ b/include/litehtml/os_types.h
+@@ -4,7 +4,7 @@
+ #if defined( WIN32 ) || defined( _WIN32 ) || defined( WINCE )
+ 
+ 	#define t_itoa(value, buffer, size, radix)	_itoa_s(value, buffer, size, radix)
+-	#define t_snprintf(s, n, format, ...) _snprintf_s(s, _TRUNCATE, n, format, __VA_ARGS__)
++	#define t_snprintf(s, n, format, ...) _snprintf_s(s, n, _TRUNCATE, format, __VA_ARGS__)
+ 
+ #else
+ 

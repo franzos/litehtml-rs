@@ -1,0 +1,85 @@
+Formatting elements left open are created again in every paragraph, so a few
+bytes add hundreds of elements. Parsing stops after 1 million nodes. A copy
+counts as 8, plus its attributes.
+Not on upstream master.
+
+diff --git a/src/gumbo/include/gumbo/parser.h b/src/gumbo/include/gumbo/parser.h
+index 95019e3..dcaa8da 100644
+--- a/src/gumbo/include/gumbo/parser.h
++++ b/src/gumbo/include/gumbo/parser.h
+@@ -20,6 +20,8 @@
+ #ifndef GUMBO_PARSER_H_
+ #define GUMBO_PARSER_H_
+ 
++#include <stddef.h>
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -48,6 +50,9 @@ typedef struct GumboInternalParser {
+   // The internal parser state.  Initialized on parse start and destroyed on
+   // parse end; end-users will never see a non-garbage value in this pointer.
+   struct GumboInternalParserState* _parser_state;
++
++  // What the nodes created so far cost, see kMaxNodes.
++  size_t _node_count;
+ } GumboParser;
+ 
+ #ifdef __cplusplus
+diff --git a/src/gumbo/parser.c b/src/gumbo/parser.c
+index c2f3da4..04f8259 100644
+--- a/src/gumbo/parser.c
++++ b/src/gumbo/parser.c
+@@ -65,6 +65,10 @@ const GumboOptions kGumboDefaultOptions = {&malloc_wrapper, &free_wrapper, NULL,
+ // Everything that walks the tree recurses once or more per level.
+ static const unsigned int kMaxOpenElements = 512;
+ 
++// Every paragraph reopens the formatting elements left open in the one before.
++static const size_t kMaxNodes = 1000000;
++static const size_t kCloneCost = 8;
++
+ static const GumboStringPiece kDoctypeHtml = GUMBO_STRING("html");
+ static const GumboStringPiece kPublicIdHtml4_0 =
+     GUMBO_STRING("-//W3C//DTD HTML 4.0//EN");
+@@ -445,6 +449,7 @@ static void set_frameset_not_ok(GumboParser* parser) {
+ 
+ static GumboNode* create_node(GumboParser* parser, GumboNodeType type) {
+   GumboNode* node = gumbo_parser_allocate(parser, sizeof(GumboNode));
++  ++parser->_node_count;
+   node->parent = NULL;
+   node->index_within_parent = -1;
+   node->type = type;
+@@ -1234,6 +1239,7 @@ GumboNode* clone_node(
+     GumboParser* parser, GumboNode* node, GumboParseFlags reason) {
+   assert(node->type == GUMBO_NODE_ELEMENT || node->type == GUMBO_NODE_TEMPLATE);
+   GumboNode* new_node = gumbo_parser_allocate(parser, sizeof(GumboNode));
++  parser->_node_count += kCloneCost;
+   *new_node = *node;
+   new_node->parent = NULL;
+   new_node->index_within_parent = -1;
+@@ -1253,6 +1259,7 @@ GumboNode* clone_node(
+     *attr = *old_attr;
+     attr->name = gumbo_copy_stringz(parser, old_attr->name);
+     attr->value = gumbo_copy_stringz(parser, old_attr->value);
++    parser->_node_count += 1 + (strlen(attr->name) + strlen(attr->value)) / 16;
+     gumbo_vector_add(parser, attr, &element->attributes);
+   }
+   return new_node;
+@@ -4000,6 +4007,7 @@ GumboOutput* gumbo_parse_with_options(
+     const GumboOptions* options, const char* buffer, size_t length) {
+   GumboParser parser;
+   parser._options = options;
++  parser._node_count = 0;
+   output_init(&parser);
+   gumbo_tokenizer_state_init(&parser, buffer, length);
+   parser_state_init(&parser);
+@@ -4075,7 +4083,8 @@ GumboOutput* gumbo_parse_with_options(
+   } while ((token.type != GUMBO_TOKEN_EOF || state->_reprocess_current_token) &&
+            !(options->stop_on_first_error && has_error) &&
+            // A token waiting to be reprocessed still owns its attributes.
+-           (state->_open_elements.length < kMaxOpenElements ||
++           ((state->_open_elements.length < kMaxOpenElements &&
++                parser._node_count < kMaxNodes) ||
+                state->_reprocess_current_token));
+ 
+   finish_parsing(&parser);

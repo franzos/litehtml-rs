@@ -1,0 +1,186 @@
+Table spans: a zero or negative colspan or rowspan reads and writes outside the
+grid, a huge one runs out of memory. Limits both as HTML does, and all grids of a
+document to 1 million cells; rows and cells beyond that are dropped. rowspan=0
+counts as 1.
+Upstream master limits the spans, but not the grids.
+
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index e01f5b4..61734a0 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -70,12 +70,14 @@ namespace litehtml
+ 		string								m_culture;
+ 		string								m_text;
+ 		document_mode						m_mode = no_quirks_mode;
++		size_t								m_table_cells = 0;
+ 	public:
+ 		document(document_container* objContainer);
+ 		virtual ~document();
+ 
+ 		document_container*				container()	{ return m_container; }
+ 		document_mode					mode() const { return m_mode; }
++		size_t&							table_cells() { return m_table_cells; }
+ 		uint_ptr						get_font(const font_description& descr, font_metrics* fm);
+ 		pixel_t							render(pixel_t max_width, render_type rt = render_all);
+ 		void							draw(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip);
+diff --git a/include/litehtml/table.h b/include/litehtml/table.h
+index 078a5e4..e78a465 100644
+--- a/include/litehtml/table.h
++++ b/include/litehtml/table.h
+@@ -201,7 +201,11 @@ namespace litehtml
+ 	private:
+ 		int						m_rows_count;
+ 		int						m_cols_count;
++		bool					m_full; // no more rows or cells are added
++		size_t					m_reserved; // rows x columns
++		size_t&					m_document_cells; // sum over all grids of the document
+ 		rows					m_cells;
++		std::vector<int>		m_span_ends; // per column: the row after the last cell's rowspan
+ 		table_column::vector	m_columns;
+ 		table_row::vector		m_rows;
+ 		std::vector<std::shared_ptr<render_item>> m_captions;
+@@ -209,15 +213,19 @@ namespace litehtml
+ 		pixel_t					m_bottom_captions_height;
+ 	public:
+ 
+-		table_grid() :
++		explicit table_grid(size_t& document_cells) :
+ 			m_rows_count(0),
+ 			m_cols_count(0),
++			m_full(false),
++			m_reserved(0),
++			m_document_cells(document_cells),
+ 			m_top_captions_height(0),
+ 			m_bottom_captions_height(0)
+ 		{
+ 		}
+ 
+ 		void			clear();
++		bool			reserve(size_t rows, size_t cols);
+ 		void			begin_row(const std::shared_ptr<render_item>& row);
+ 		void			add_cell(const std::shared_ptr<render_item>& el);
+ 		bool			is_rowspanned(int r, int c);
+diff --git a/src/document.cpp b/src/document.cpp
+index 2bf1cf4..40625d9 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -849,6 +849,7 @@ bool document::media_changed()
+ 		m_root->clear_renders();
+ 		// Items of the old tree can lack the parent that fix_table_parent() dereferences.
+ 		m_tabular_elements.clear();
++		m_table_cells = 0;
+ 		m_root_render = m_root->create_render_item(nullptr);
+ 		fix_tables_layout();
+ 		if (m_root_render)
+diff --git a/src/render_table.cpp b/src/render_table.cpp
+index 97a8abf..c867398 100644
+--- a/src/render_table.cpp
++++ b/src/render_table.cpp
+@@ -395,7 +395,7 @@ litehtml::rendered_width litehtml::render_item_table::_render(pixel_t x, pixel_t
+ std::shared_ptr<litehtml::render_item> litehtml::render_item_table::init()
+ {
+     // Initialize Grid
+-    m_grid = std::make_unique<table_grid>();
++    m_grid = std::make_unique<table_grid>(src_el()->get_document()->table_cells());
+ 
+     go_inside_table 		table_selector;
+     table_rows_selector		row_selector;
+diff --git a/src/table.cpp b/src/table.cpp
+index 7f5a71f..38c29b5 100644
+--- a/src/table.cpp
++++ b/src/table.cpp
+@@ -3,20 +3,48 @@
+ #include "element.h"
+ #include "render_item.h"
+ #include "types.h"
++#include <algorithm>
++
++static const size_t max_document_cells = 1000000;
++
++bool litehtml::table_grid::reserve(size_t rows, size_t cols)
++{
++	size_t added = rows * cols - m_reserved;
++	if(added > max_document_cells - m_document_cells)
++	{
++		m_full = true;
++		return false;
++	}
++	m_document_cells += added;
++	m_reserved += added;
++	return true;
++}
+ 
+ void litehtml::table_grid::add_cell(const std::shared_ptr<render_item>& el)
+ {
++	if(m_full) return;
++
+ 	table_cell cell;
+ 	cell.el = el;
+-	cell.colspan	= atoi(el->src_el()->get_attr("colspan", "1"));
+-	cell.rowspan	= atoi(el->src_el()->get_attr("rowspan", "1"));
++	cell.colspan	= std::clamp(atoi(el->src_el()->get_attr("colspan", "1")), 1, 1000);
++	cell.rowspan	= std::clamp(atoi(el->src_el()->get_attr("rowspan", "1")), 1, 65534);
+ 	cell.borders	= el->get_borders();
+ 
+-	while( is_rowspanned( (int) m_cells.size() - 1, (int) m_cells.back().size() ) )
++	int row = (int) m_cells.size() - 1;
++	int col = (int) m_cells.back().size();
++	while( is_rowspanned( row, col ) )
+ 	{
+-		m_cells.back().emplace_back();
++		col++;
+ 	}
+ 
++	int cols_count = std::max(m_cols_count, col + cell.colspan);
++	if(!reserve(m_cells.size(), cols_count)) return;
++
++	m_cols_count = cols_count;
++	m_span_ends.resize(cols_count);
++	m_span_ends[col] = row + cell.rowspan;
++
++	m_cells.back().resize(col);
+ 	m_cells.back().push_back(cell);
+ 	for(int i = 1; i < cell.colspan; i++)
+ 	{
+@@ -28,6 +56,8 @@ void litehtml::table_grid::add_cell(const std::shared_ptr<render_item>& el)
+ 
+ void litehtml::table_grid::begin_row(const std::shared_ptr<render_item>& row)
+ {
++	if(m_full || !reserve(m_cells.size() + 1, m_cols_count)) return;
++
+ 	std::vector<table_cell> r;
+ 	m_cells.push_back(r);
+ 	
+@@ -37,20 +67,7 @@ void litehtml::table_grid::begin_row(const std::shared_ptr<render_item>& row)
+ 
+ bool litehtml::table_grid::is_rowspanned( int r, int c )
+ {
+-	for(int row = r - 1; row >= 0; row--)
+-	{
+-		if(c < (int) m_cells[row].size())
+-		{
+-			if(m_cells[row][c].rowspan > 1)
+-			{
+-				if(m_cells[row][c].rowspan >= r - row + 1)
+-				{
+-					return true;
+-				}
+-			}
+-		}
+-	}
+-	return false;
++	return c < (int) m_span_ends.size() && m_span_ends[c] > r;
+ }
+ 
+ void litehtml::table_grid::finish()
+@@ -412,7 +429,10 @@ void litehtml::table_grid::clear()
+ {
+ 	m_rows_count	= 0;
+ 	m_cols_count	= 0;
++	m_full			= false;
++	m_reserved		= 0;
+ 	m_cells.clear();
++	m_span_ends.clear();
+ 	m_columns.clear();
+ 	m_rows.clear();
+ }

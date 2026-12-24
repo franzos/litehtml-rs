@@ -9,14 +9,11 @@ use crate::html::{self, ByteResolver};
 // Email user-agent stylesheet
 // ---------------------------------------------------------------------------
 
-pub const EMAIL_MASTER_CSS: &str = "\
-body { margin: 0; padding: 0; word-wrap: break-word; overflow-wrap: break-word; }\n\
-img { max-width: 100%; height: auto; }\n\
-table { border-collapse: collapse; mso-table-lspace: 0; mso-table-rspace: 0; }\n\
-td, th { padding: 0; }\n\
-a { color: inherit; }\n\
-p, h1, h2, h3, h4, h5, h6 { margin: 0; padding: 0; }\n\
-";
+/// User-agent stylesheet for email: the default stylesheet of
+/// [`Document::from_html`](crate::Document::from_html), followed by email rules.
+///
+/// Pass it as `master_css`.
+pub const EMAIL_MASTER_CSS: &str = include_str!("email.css");
 
 // ---------------------------------------------------------------------------
 // Email preprocessing pipeline
@@ -45,7 +42,7 @@ pub fn prepare_email_html(
 pub struct PreparedEmail {
     /// Sanitized, UTF-8 HTML with image URIs intact.
     pub html: String,
-    /// Resolved images: `(original_uri, decoded_bytes)`.
+    /// Resolved images, see [`html::PreparedHtml::images`].
     pub images: Vec<(String, Vec<u8>)>,
 }
 
@@ -63,6 +60,25 @@ mod tests {
         assert!(EMAIL_MASTER_CSS.contains("word-wrap: break-word"));
         assert!(EMAIL_MASTER_CSS.contains("max-width: 100%"));
         assert!(EMAIL_MASTER_CSS.contains("border-collapse"));
+    }
+
+    #[test]
+    fn master_css_starts_with_engine_default() {
+        let header = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../litehtml-sys/vendor/litehtml/include/litehtml/master_css.h"
+        );
+        // The published crate doesn't contain the engine sources.
+        let Ok(header) = std::fs::read_to_string(header) else {
+            return;
+        };
+        let (_, css) = header.split_once("R\"##(").unwrap();
+        let (css, _) = css.split_once(")##\"").unwrap();
+        let expected = format!("{css} table {{ text-align: left; }}");
+        let mut actual = EMAIL_MASTER_CSS.split_whitespace();
+        for word in expected.split_whitespace() {
+            assert_eq!(actual.next(), Some(word));
+        }
     }
 
     #[test]

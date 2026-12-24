@@ -16,35 +16,87 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          components: clippy
+          toolchain: stable
+          components: clippy, rustfmt
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
-      - run: cargo check --workspace --all-features
-      - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+      - name: Compare the committed bindings with generated ones
+        run: |
+          diff <(rustfmt --edition 2021 < litehtml-sys/src/bindings.rs) \
+            <(rustfmt --edition 2021 < target/debug/build/litehtml-sys-*/out/bindings.rs)
 
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # Font tests skip fonts that aren't installed; Cantarell is a variable font.
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
-      - run: cargo test --workspace --all-features
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev fonts-cantarell fonts-dejavu-core
+      - run: cargo test --workspace --all-features --locked
+
+  msrv:
+    name: ${{ matrix.crate }} on Rust ${{ matrix.rust }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: litehtml-sys
+            rust: "1.85"
+            features: vendored
+          - crate: litehtml
+            rust: "1.89"
+            features: pixbuf,html,email
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - run: cargo test --lib -p ${{ matrix.crate }} --features ${{ matrix.features }} --locked
+
+  build:
+    name: Build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: cargo build -p litehtml --features pixbuf,html,email --all-targets --locked
+      - run: cargo test -p litehtml-sys --locked
 
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt --check

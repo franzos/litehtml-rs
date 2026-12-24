@@ -1,0 +1,19 @@
+CSS numbers too large for a float became infinity, and layout arithmetic turned
+that into NaN. z-index: 2147483647 overflowed to the lowest value. Numbers are
+limited to 2147483520, the largest float that fits an int.
+Not on upstream master.
+
+diff --git a/src/css_tokenizer.cpp b/src/css_tokenizer.cpp
+index 3daf31f..d1b792e 100644
+--- a/src/css_tokenizer.cpp
++++ b/src/css_tokenizer.cpp
+@@ -380,6 +380,9 @@ double css_tokenizer::consume_number(css_number_type& type)
+ 
+ 	// 6. Convert repr to a number, and set the value to the returned value.
+ 	double value = convert_string_to_number(repr);
++	// The largest float that fits an int. In this order NaN turns into the limit too.
++	const double limit = 2147483520;
++	value = std::max(-limit, std::min(limit, value));
+ 
+ 	// 7. Return value and type.
+ 	return value;

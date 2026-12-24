@@ -1,0 +1,53 @@
+media_changed() rebuilds the render tree without the anonymous table boxes, so a
+table-cell outside a table loses its layout. It also leaves expired entries at
+the front of element::m_renders, so get_render_item() returns null.
+Fixed on upstream master, not in v0.10.
+
+diff --git a/include/litehtml/element.h b/include/litehtml/element.h
+index da83e75f..b0a84655 100644
+--- a/include/litehtml/element.h
++++ b/include/litehtml/element.h
+@@ -133,6 +133,7 @@ namespace litehtml
+ 		virtual std::shared_ptr<render_item> create_render_item(const std::shared_ptr<render_item>& parent_ri);
+ 		bool requires_styles_update();
+ 		void add_render(const std::shared_ptr<render_item>& ri);
++		void clear_renders();
+ 		bool find_styles_changes( position::vector& redraw_boxes);
+ 		element::ptr add_pseudo_before(const style& style)
+ 		{
+diff --git a/src/document.cpp b/src/document.cpp
+index abf39872..2bf1cf46 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -846,7 +846,11 @@ bool document::media_changed()
+ 		// so rebuild it here to add/remove render items for elements whose display
+ 		// just changed; otherwise a newly-shown element keeps no render item and
+ 		// never lays out (it collapses to zero).
++		m_root->clear_renders();
++		// Items of the old tree can lack the parent that fix_table_parent() dereferences.
++		m_tabular_elements.clear();
+ 		m_root_render = m_root->create_render_item(nullptr);
++		fix_tables_layout();
+ 		if (m_root_render)
+ 		{
+ 			m_root_render = m_root_render->init();
+diff --git a/src/element.cpp b/src/element.cpp
+index ba339ea9..b6ee3d19 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -209,6 +209,15 @@ void element::add_render(const std::shared_ptr<render_item>& ri)
+ 	m_renders.push_back(ri);
+ }
+ 
++void element::clear_renders()
++{
++	m_renders.clear();
++	for(const auto& child : m_children)
++	{
++		child->clear_renders();
++	}
++}
++
+ bool element::find_styles_changes( position::vector& redraw_boxes)
+ {
+ 	if(css().get_display() == display_inline_text)

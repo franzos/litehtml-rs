@@ -1,0 +1,25 @@
+font-weight bolder and lighter dereference the missing parent of the root element.
+Fixed on upstream master, not in v0.10.
+
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 59ef0f7..55f533b 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -413,7 +413,7 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+ 				break;
+ 			case font_weight_bolder:
+ 				{
+-					const int inherited = (int) el->parent()->css().m_font_weight.val();
++					const int inherited = el->parent() ? (int) el->parent()->css().m_font_weight.val() : 400;
+ 					if(inherited < 400) m_font_weight = 400;
+ 					else if(inherited >= 400 && inherited < 600) m_font_weight = 700;
+ 					else m_font_weight = 900;
+@@ -421,7 +421,7 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+ 				break;
+ 			case font_weight_lighter:
+ 				{
+-					const int inherited = (int) el->parent()->css().m_font_weight.val();
++					const int inherited = el->parent() ? (int) el->parent()->css().m_font_weight.val() : 400;
+ 					if(inherited < 600) m_font_weight = 100;
+ 					else if(inherited >= 600 && inherited < 800) m_font_weight = 400;
+ 					else m_font_weight = 700;

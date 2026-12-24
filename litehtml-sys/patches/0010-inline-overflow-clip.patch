@@ -1,0 +1,17 @@
+An inline element with overflow other than visible sets no clip, but removes one,
+which ends the clip of an element around it.
+Upstream master replaced the clip calls.
+
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index b2109e7..2be7c7b 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -913,7 +913,7 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+         }
+     }
+ 
+-    if (src_el()->css().get_overflow() > overflow_visible)
++    if (src_el()->css().get_overflow() > overflow_visible && src_el()->css().get_display() != display_inline)
+     {
+         doc->container()->del_clip();
+     }

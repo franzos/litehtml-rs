@@ -1,0 +1,26 @@
+Roman list markers grow by one letter per 1000, so a large start value runs out of
+memory. Values above 3999 are written in decimal.
+Not on upstream master.
+
+diff --git a/src/num_cvt.cpp b/src/num_cvt.cpp
+index b1d0f3b..ff3cc59 100644
+--- a/src/num_cvt.cpp
++++ b/src/num_cvt.cpp
+@@ -55,6 +55,8 @@ litehtml::string litehtml::num_cvt::to_greek_lower(int val)
+ 
+ litehtml::string litehtml::num_cvt::to_roman_lower(int value)
+ {
++	if (value > 3999) return std::to_string(value);
++
+ 	struct romandata_t { int value; const char* numeral; };
+ 	const struct romandata_t romandata[] =
+ 	{
+@@ -82,6 +84,8 @@ litehtml::string litehtml::num_cvt::to_roman_lower(int value)
+ 
+ litehtml::string litehtml::num_cvt::to_roman_upper(int value)
+ {
++	if (value > 3999) return std::to_string(value);
++
+ 	struct romandata_t { int value; const char* numeral; };
+ 	const struct romandata_t romandata[] =
+ 	{

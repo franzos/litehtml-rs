@@ -12,17 +12,25 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
       - name: Run tests
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --all-features --locked
+
+      # Builds both packaged crates against each other. The upload steps run no
+      # build, so the token isn't in the environment of any dependency's build script.
+      - name: Verify the packages
+        run: cargo publish --workspace --dry-run --locked
 
       # Plain `cargo publish` (not a wrapper action) so Scorecard credits
       # Packaging. Publish sys before the crate that depends on it; skip either
@@ -33,7 +41,7 @@ jobs:
           if curl -sf -A "litehtml-rs-ci (mail@gofranz.com)" https://index.crates.io/li/te/litehtml-sys | grep -q "\"vers\":\"$ver\""; then
             echo "litehtml-sys $ver already published, skipping"
           else
-            cargo publish -p litehtml-sys --locked
+            cargo publish -p litehtml-sys --locked --no-verify
           fi
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -44,7 +52,7 @@ jobs:
           if curl -sf -A "litehtml-rs-ci (mail@gofranz.com)" https://index.crates.io/li/te/litehtml | grep -q "\"vers\":\"$ver\""; then
             echo "litehtml $ver already published, skipping"
           else
-            cargo publish -p litehtml --locked
+            cargo publish -p litehtml --locked --no-verify
           fi
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

@@ -1,0 +1,24 @@
+line_box::new_width() never advances past the first item it moves to the next
+line and appends null items until memory runs out.
+Fixed on upstream master, not in v0.10.
+
+diff --git a/src/line_box.cpp b/src/line_box.cpp
+index 091a96c..b445cf9 100644
+--- a/src/line_box.cpp
++++ b/src/line_box.cpp
+@@ -882,14 +882,7 @@ std::list< std::unique_ptr<litehtml::line_box_item> > litehtml::line_box::new_wi
+             }
+ 			i++;
+         }
+-        if(remove_begin != m_items.end())
+-        {
+-			while(remove_begin != m_items.end())
+-			{
+-				ret_items.emplace_back(std::move(*remove_begin));
+-			}
+-            m_items.erase(remove_begin, m_items.end());
+-        }
++        ret_items.splice(ret_items.end(), m_items, remove_begin, m_items.end());
+     }
+ 	return ret_items;
+ }

@@ -1,0 +1,55 @@
+Flex factors are cast to int in thousandths and summed as int. Large ones
+overflowed, so the item got no space or 100 million pixels. They are limited to
+the range of an int and summed as int64_t.
+Upstream master has the same casts.
+
+diff --git a/src/flex_item.cpp b/src/flex_item.cpp
+index 0b24d17..51893f0 100644
+--- a/src/flex_item.cpp
++++ b/src/flex_item.cpp
+@@ -3,15 +3,21 @@
+ #include "flex_line.h"
+ #include "types.h"
+ 
++// flex_line sums the results as int64_t, negative ones are replaced below
++static int flex_factor(float value)
++{
++	return (int) std::clamp(std::nearbyint(value * 1000.0), -1.0, 2147483647.0);
++}
++
+ void litehtml::flex_item::init(const litehtml::containing_block_context &self_size,
+ 							   litehtml::formatting_context *fmt_ctx, flex_align_items align_items)
+ {
+-	grow = (int) std::nearbyint(el->css().get_flex_grow() * 1000.0);
++	grow = flex_factor(el->css().get_flex_grow());
+ 	// Negative numbers are invalid.
+ 	// https://www.w3.org/TR/css-flexbox-1/#valdef-flex-grow-number
+ 	if(grow < 0) grow = 0;
+ 
+-	shrink = (int) std::nearbyint(el->css().get_flex_shrink() * 1000.0);
++	shrink = flex_factor(el->css().get_flex_shrink());
+ 	// Negative numbers are invalid.
+ 	// https://www.w3.org/TR/css-flexbox-1/#valdef-flex-shrink-number
+ 	if(shrink < 0) shrink = 1000;
+diff --git a/src/flex_line.cpp b/src/flex_line.cpp
+index 9693139..2081945 100644
+--- a/src/flex_line.cpp
++++ b/src/flex_line.cpp
+@@ -60,7 +60,7 @@ void litehtml::flex_line::distribute_free_space_grow(pixel_t container_main_size
+ 		// If the magnitude of this value is less than the magnitude of the remaining free space, use
+ 		// this as the remaining free space. 
+ 
+-		int sum_flex_grow_factor = 0;
++		int64_t sum_flex_grow_factor = 0;
+ 		pixel_t remaining_free_space = container_main_size;
+ 
+ 		for (auto& item : items)
+@@ -151,7 +151,7 @@ void litehtml::flex_line::distribute_free_space_shrink(pixel_t container_main_si
+ 		// If the magnitude of this value is less than the magnitude of the remaining free space, use
+ 		// this as the remaining free space. 
+ 
+-		int sum_flex_shrink_factor = 0;
++		int64_t sum_flex_shrink_factor = 0;
+ 		pixel_t sum_scaled_flex_shrink_factor = 0;
+ 		pixel_t remaining_free_space = container_main_size;
+ 

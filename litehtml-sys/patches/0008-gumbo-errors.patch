@@ -1,0 +1,51 @@
+Every parse error copies the stack of open elements, which takes quadratic memory
+for deeply nested broken markup, and nothing reads the errors. Records none. The
+tag buffer is reset on a duplicate attribute even without an error record.
+Not on upstream master.
+
+diff --git a/src/gumbo/include/gumbo.h b/src/gumbo/include/gumbo.h
+index 83cd22d..752dcd5 100644
+--- a/src/gumbo/include/gumbo.h
++++ b/src/gumbo/include/gumbo.h
+@@ -593,7 +593,7 @@ typedef struct GumboInternalOptions {
+    * is provided so that if the page is totally borked, we don't completely fill
+    * up the errors vector and exhaust memory with useless redundant errors.  Set
+    * to -1 to disable the limit.
+-   * Default: -1
++   * Default: 0
+    */
+   int max_errors;
+ 
+diff --git a/src/gumbo/parser.c b/src/gumbo/parser.c
+index 0ab3f92..e435a4e 100644
+--- a/src/gumbo/parser.c
++++ b/src/gumbo/parser.c
+@@ -60,7 +60,7 @@ static void* malloc_wrapper(void* unused, size_t size) { return malloc(size); }
+ static void free_wrapper(void* unused, void* ptr) { free(ptr); }
+ 
+ const GumboOptions kGumboDefaultOptions = {&malloc_wrapper, &free_wrapper, NULL,
+-    8, false, -1, GUMBO_TAG_LAST, GUMBO_NAMESPACE_HTML};
++    8, false, 0, GUMBO_TAG_LAST, GUMBO_NAMESPACE_HTML};
+ 
+ static const GumboStringPiece kDoctypeHtml = GUMBO_STRING("html");
+ static const GumboStringPiece kPublicIdHtml4_0 =
+diff --git a/src/gumbo/tokenizer.c b/src/gumbo/tokenizer.c
+index a4e72d5..e890c87 100644
+--- a/src/gumbo/tokenizer.c
++++ b/src/gumbo/tokenizer.c
+@@ -770,7 +770,6 @@ static void add_duplicate_attr_error(GumboParser* parser, const char* attr_name,
+   error->v.duplicate_attr.original_index = original_index;
+   error->v.duplicate_attr.new_index = new_index;
+   copy_over_tag_buffer(parser, &error->v.duplicate_attr.name);
+-  reinitialize_tag_buffer(parser);
+ }
+ 
+ // Creates a new attribute in the current tag, copying the current tag buffer to
+@@ -795,6 +794,7 @@ static bool finish_attribute_name(GumboParser* parser) {
+             tag_state->_buffer.length) == 0) {
+       // Identical attribute; bail.
+       add_duplicate_attr_error(parser, attr->name, i, attributes->length);
++      reinitialize_tag_buffer(parser);
+       tag_state->_drop_next_attr_value = true;
+       return false;
+     }

@@ -1,0 +1,60 @@
+A float was moved down until it fits, forever if its position isn't finite.
+Upstream master has the same loops.
+
+diff --git a/src/formatting_context.cpp b/src/formatting_context.cpp
+index e79f141..daf19f4 100644
+--- a/src/formatting_context.cpp
++++ b/src/formatting_context.cpp
+@@ -347,7 +347,8 @@ litehtml::formatting_context::new_position litehtml::formatting_context::place_t
+ 				}
+ 			}
+ 		}
+-		if(pos_el.right() > max_right && found)
++		// y doesn't advance if it isn't finite
++		if(pos_el.right() > max_right && found && max_left_pos->bottom() > pos_el.y)
+ 		{
+ 			// move to next line
+ 			next_line = true;
+@@ -373,12 +374,13 @@ litehtml::formatting_context::new_position litehtml::formatting_context::place_t
+ 					min_right  = std::min(min_right, fb.pos.left());
+ 				}
+ 				// if element intersects float box move it to the next line
+-				if(fb.pos.does_intersect(&pos_el, true))
++				const pixel_t next_y =
++					max_left_pos.has_value() ? std::min(max_left_pos->bottom(), fb.pos.bottom()) : fb.pos.bottom();
++				if(fb.pos.does_intersect(&pos_el, true) && next_y > pos_el.y)
+ 				{
+ 					right_side = false;
+ 					pos_el.x = m_current_left + el_pos.el_margins.left;
+-					pos_el.y =
+-						max_left_pos.has_value() ? std::min(max_left_pos->bottom(), fb.pos.bottom()) : fb.pos.bottom();
++					pos_el.y = next_y;
+ 					found		= true;
+ 					next_line	= true;
+ 					was_changed = true;
+@@ -449,7 +451,7 @@ litehtml::formatting_context::new_position litehtml::formatting_context::place_t
+ 				}
+ 			}
+ 		}
+-		if(pos_el.left() < m_current_left && found)
++		if(pos_el.left() < m_current_left && found && min_right_pos->bottom() > pos_el.y)
+ 		{
+ 			// move to next line
+ 			right_side = false;
+@@ -475,12 +477,13 @@ litehtml::formatting_context::new_position litehtml::formatting_context::place_t
+ 					max_left  = std::max(max_left, fb.pos.right());
+ 				}
+ 				// if element intersects float box move it to the next line
+-				if(fb.pos.does_intersect(&pos_el, true))
++				const pixel_t next_y =
++					min_right_pos.has_value() ? std::min(min_right_pos->bottom(), fb.pos.bottom()) : fb.pos.bottom();
++				if(fb.pos.does_intersect(&pos_el, true) && next_y > pos_el.y)
+ 				{
+ 					left_side	= false;
+ 					pos_el.x	= max_right - pos_el.width - el_pos.el_margins.left;
+-					pos_el.y	= min_right_pos.has_value() ? std::min(min_right_pos->bottom(), fb.pos.bottom())
+-															: fb.pos.bottom();
++					pos_el.y	= next_y;
+ 					found		= true;
+ 					next_line	= true;
+ 					was_changed = true;

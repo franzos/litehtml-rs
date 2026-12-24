@@ -1238,6 +1238,9 @@ impl std::fmt::Debug for ConicGradient<'_> {
 pub trait DocumentContainer {
     /// Create a font matching the given description. Returns a handle (used as
     /// an opaque identifier in subsequent calls) and the resulting metrics.
+    ///
+    /// Handle 0 means "no font": litehtml doesn't draw text with it, but still
+    /// passes it to [`delete_font`](Self::delete_font).
     fn create_font(&mut self, descr: &FontDescription) -> (FontHandle, FontMetrics);
 
     /// Release resources associated with a previously created font handle.
@@ -1256,9 +1259,9 @@ pub trait DocumentContainer {
         pos: Position,
     );
 
-    /// Convert typographic points to device pixels.
+    /// Convert typographic points to CSS pixels.
     fn pt_to_px(&self, pt: f32) -> f32 {
-        (pt * 96.0 / 72.0).round()
+        pt * 96.0 / 72.0
     }
 
     /// Default font size in pixels.
@@ -1357,6 +1360,9 @@ pub trait DocumentContainer {
     /// If the second element is `Some`, litehtml uses it as the base URL
     /// for any relative URLs inside the stylesheet. Typically this should
     /// be the resolved URL of the CSS file itself.
+    ///
+    /// Called at most 256 times per document; further imports are treated as
+    /// empty.
     fn import_css(&self, url: &str, baseurl: &str) -> (String, Option<String>) {
         (String::new(), None)
     }
@@ -1412,6 +1418,9 @@ unsafe fn c_str_to_str<'a>(ptr: *const c_char) -> &'a str {
 // Bridge: C callback functions that dispatch to DocumentContainer
 // ---------------------------------------------------------------------------
 
+/// Stylesheet imports per document. Bounds both breadth and nesting, which recurses in the engine.
+const MAX_IMPORTS: usize = 256;
+
 /// Internal data kept alive for the duration of a [`Document`]. Stores the
 /// container reference and any cached values needed by callbacks.
 ///
@@ -1421,6 +1430,7 @@ unsafe fn c_str_to_str<'a>(ptr: *const c_char) -> &'a str {
 /// re-entrantly — at most one callback is active at any time.
 struct BridgeData<'a> {
     container: &'a mut dyn DocumentContainer,
+    import_count: usize,
     /// Cached null-terminated default font name, kept alive so the pointer
     /// returned by `get_default_font_name` remains valid.
     default_font_name: CString,
@@ -1776,6 +1786,13 @@ unsafe extern "C" fn cb_import_css(
         let bridge = bridge_from_user_data(user_data);
         let url = c_str_to_str(url);
         let baseurl = c_str_to_str(baseurl);
+        bridge.import_count += 1;
+        if bridge.import_count > MAX_IMPORTS {
+            if bridge.import_count == MAX_IMPORTS + 1 {
+                warn!("document imports more than {MAX_IMPORTS} stylesheets, ignoring the rest");
+            }
+            return;
+        }
         let (css_text, new_baseurl) = bridge.container.import_css(url, baseurl);
         if let Some(set_fn) = set_result {
             let c_result = CString::new(css_text).unwrap_or_else(|_| {
@@ -1891,7 +1908,8 @@ static CONTAINER_VTABLE: sys::lh_container_vtable_t = sys::lh_container_vtable_t
 // Document
 // ---------------------------------------------------------------------------
 
-/// Escape CSS meta-characters in an identifier for use in selectors.
+/// Escape a string for use as an identifier in CSS selectors, following CSSOM's
+/// [serialize an identifier](https://drafts.csswg.org/cssom/#serialize-an-identifier).
 ///
 /// Without escaping, `select_one("#foo.bar")` is parsed as "id=foo AND class=bar".
 /// With escaping, `select_one(&format!("#{}", css_escape_ident("foo.bar")))` correctly
@@ -1899,41 +1917,20 @@ static CONTAINER_VTABLE: sys::lh_container_vtable_t = sys::lh_container_vtable_t
 pub fn css_escape_ident(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for (i, c) in s.chars().enumerate() {
-        if matches!(
-            c,
-            '.' | ':'
-                | '['
-                | ']'
-                | '('
-                | ')'
-                | '#'
-                | '>'
-                | '+'
-                | '~'
-                | ','
-                | ' '
-                | '{'
-                | '}'
-                | '!'
-                | '"'
-                | '\''
-                | '\\'
-                | '/'
-                | '='
-                | '^'
-                | '$'
-                | '*'
-                | '|'
-                | '%'
-                | '&'
-                | '@'
-        ) {
-            out.push('\\');
+        let leading = i == 0 || (i == 1 && s.starts_with('-'));
+        match c {
+            '\0' => out.push(char::REPLACEMENT_CHARACTER),
+            _ if c.is_ascii_control() || (leading && c.is_ascii_digit()) => {
+                out.push_str(&format!("\\{:x} ", u32::from(c)));
+            }
+            '-' if s.len() > 1 => out.push(c),
+            '_' => out.push(c),
+            _ if c.is_ascii_alphanumeric() || !c.is_ascii() => out.push(c),
+            _ => {
+                out.push('\\');
+                out.push(c);
+            }
         }
-        if i == 0 && c.is_ascii_digit() {
-            out.push('\\');
-        }
-        out.push(c);
     }
     out
 }
@@ -2141,7 +2138,8 @@ impl<'a> Document<'a> {
     /// or if litehtml fails to create the document.
     ///
     /// `master_css` is the user-agent stylesheet applied before any document
-    /// styles. `user_styles` are additional CSS rules applied after the
+    /// styles. It replaces the engine's default stylesheet, which `None`
+    /// selects. `user_styles` are additional CSS rules applied after the
     /// document styles.
     #[must_use = "document must be stored for rendering"]
     pub fn from_html(
@@ -2170,6 +2168,7 @@ impl<'a> Document<'a> {
 
         let bridge_data = BridgeData {
             container,
+            import_count: 0,
             default_font_name,
         };
         let bridge_ptr = Box::into_raw(Box::new(bridge_data));
@@ -2214,6 +2213,8 @@ impl<'a> Document<'a> {
     pub fn draw(&mut self, hdc: DrawContext, x: f32, y: f32, clip: Option<Position>) {
         let clip_c = clip.map(sys::lh_position_t::from);
         let clip_ptr = clip_c.as_ref().map_or(std::ptr::null(), |c| c as *const _);
+        #[cfg(feature = "pixbuf")]
+        pixbuf::start_draw();
         unsafe {
             sys::lh_document_draw(self.raw, hdc.0, x, y, clip_ptr);
         }
@@ -2395,15 +2396,21 @@ pub mod email;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     /// Minimal container that stubs every required method with safe defaults.
     struct TestContainer {
         next_font_id: usize,
+        media_width: Rc<Cell<f32>>,
     }
 
     impl TestContainer {
         fn new() -> Self {
-            Self { next_font_id: 1 }
+            Self {
+                next_font_id: 1,
+                media_width: Rc::new(Cell::new(800.0)),
+            }
         }
     }
 
@@ -2454,7 +2461,7 @@ mod tests {
         fn get_media_features(&self) -> MediaFeatures {
             MediaFeatures {
                 media_type: MediaType::Screen,
-                width: 800.0,
+                width: self.media_width.get(),
                 height: 600.0,
                 device_width: 800.0,
                 device_height: 600.0,
@@ -2517,6 +2524,49 @@ mod tests {
         let mut doc = Document::from_html("<p>Test</p>", &mut container, None, None).unwrap();
         let _ = doc.render(800.0);
         let _ = doc.media_changed();
+    }
+
+    #[test]
+    fn test_media_changed_rebuilds_tables() {
+        let html = "<style>
+            .cell { display: table-cell; width: 100px }
+            @media (max-width: 500px) { .cell { width: 60px } }
+        </style>
+        <div><div class='cell'>a</div><div class='cell' id='second'>b</div></div>";
+        let second_cell = |doc: &mut Document| {
+            let _ = doc.render(400.0);
+            let cell = doc.root().unwrap().select_one("#second").unwrap();
+            cell.placement()
+        };
+
+        let mut container = TestContainer::new();
+        let media_width = container.media_width.clone();
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        let wide = second_cell(&mut doc);
+        media_width.set(400.0);
+        assert!(doc.media_changed());
+        let resized = second_cell(&mut doc);
+
+        let mut container = TestContainer::new();
+        container.media_width.set(400.0);
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        let narrow = second_cell(&mut doc);
+
+        assert_ne!(wide, narrow);
+        assert_eq!(resized, narrow);
+    }
+
+    #[test]
+    fn test_media_changed_keeps_inline_boxes() {
+        let html = "<style>@media (max-width: 500px) { p { color: red } }</style><p><b>x</b></p>";
+        let mut container = TestContainer::new();
+        let media_width = container.media_width.clone();
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        media_width.set(400.0);
+        assert!(doc.media_changed());
+        let _ = doc.render(400.0);
+        let bold = doc.root().unwrap().select_one("b").unwrap();
+        assert_eq!(bold.inline_boxes().len(), 1);
     }
 
     #[test]
@@ -2705,7 +2755,71 @@ mod tests {
         assert!(el.is_some(), "should find an element at (10, 10)");
     }
 
-    // test_not_send_sync is now a compile_fail doc test on the Document struct.
+    #[test]
+    fn test_html_charset_is_ignored() {
+        let mut container = TestContainer::new();
+        let html = r#"<meta charset="windows-1252"><p>é</p>"#;
+        let doc = Document::from_html(html, &mut container, None, None).unwrap();
+        let p = doc.root().unwrap().select_one("p").unwrap();
+        assert_eq!(p.get_text(), "é");
+    }
+
+    #[test]
+    fn test_css_escape_ident_serializes_per_cssom() {
+        assert_eq!(css_escape_ident("a-b_C1é"), "a-b_C1é");
+        assert_eq!(css_escape_ident("foo.bar"), "foo\\.bar");
+        assert_eq!(css_escape_ident("1abc"), "\\31 abc");
+        assert_eq!(css_escape_ident("-1a"), "-\\31 a");
+        assert_eq!(css_escape_ident("-"), "\\-");
+        assert_eq!(css_escape_ident("--1"), "--1");
+        assert_eq!(css_escape_ident("a\0\u{1}\u{7f}"), "a\u{fffd}\\1 \\7f ");
+    }
+
+    #[test]
+    fn test_css_escape_ident_round_trips_through_select_one() {
+        for id in ["1abc", "-1a", "-", "--1", "foo.bar", "a;b", "a`b?", "é1"] {
+            let mut container = TestContainer::new();
+            let html = format!("<p id=\"{id}\">x</p>");
+            let doc = Document::from_html(&html, &mut container, None, None).unwrap();
+            let selector = format!("#{}", css_escape_ident(id));
+            assert!(
+                doc.root().unwrap().select_one(&selector).is_some(),
+                "{selector:?} doesn't match {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_add_stylesheet_respects_media() {
+        let font_size = |css: &str, media: Option<&str>| {
+            let mut container = TestContainer::new();
+            let mut doc = Document::from_html("<p>x</p>", &mut container, None, None).unwrap();
+            doc.add_stylesheet(css, None, media).unwrap();
+            let p = doc.root().unwrap().select_one("p").unwrap();
+            p.font_size()
+        };
+        let css = "p { font-size: 40px }";
+        assert_eq!(font_size(css, None), 40.0);
+        assert_eq!(font_size(css, Some("screen")), 40.0);
+        assert_eq!(font_size(css, Some("print")), 16.0);
+
+        let screen = "@media screen { p { font-size: 40px } }";
+        let print = "@media print { p { font-size: 40px } }";
+        assert_eq!(font_size(screen, None), 40.0);
+        assert_eq!(font_size(print, None), 16.0);
+        assert_eq!(font_size(screen, Some("(min-width: 100px)")), 40.0);
+        assert_eq!(font_size(screen, Some("print")), 16.0);
+        assert_eq!(font_size(print, Some("screen")), 16.0);
+    }
+
+    #[test]
+    fn test_add_stylesheet_leaves_media_unchanged() {
+        let mut container = TestContainer::new();
+        let mut doc = Document::from_html("<p>x</p>", &mut container, None, None).unwrap();
+        let css = "@media (min-width: 1px) { p { color: red } }";
+        doc.add_stylesheet(css, None, Some("screen")).unwrap();
+        assert!(!doc.media_changed());
+    }
 
     #[cfg(feature = "pixbuf")]
     mod pixbuf_tests {

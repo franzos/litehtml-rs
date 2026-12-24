@@ -5,15 +5,13 @@
 //! placement, so hit testing and rectangle computation use the element's
 //! placement directly rather than simulating line wrapping.
 //!
-//! # Safety
-//!
-//! `Selection` stores raw element pointers internally. The caller must ensure
-//! the parent `Document` outlives the `Selection` — element pointers become
-//! invalid once the document is dropped.
+//! `Selection` keeps the elements it starts and ends in alive. If one of them is
+//! no longer part of its document, because the document was dropped or a restyle
+//! replaced the element, there is no selected text and no rectangles.
 //!
 //! # Usage
 //!
-//! The selection API accepts a text measurement function `&dyn Fn(&str, usize) -> f32`
+//! The selection API accepts a text measurement function `&dyn Fn(&str, FontHandle) -> f32`
 //! rather than `&dyn DocumentContainer`, because `Document` already holds a mutable
 //! borrow of the container. Consumers should capture their own measurement function
 //! before creating the document, or use a separate measurement path.
@@ -26,46 +24,76 @@
 //! ```
 
 use crate::{Document, Element, FontHandle, Position};
+use std::ffi::c_void;
 use std::marker::PhantomData;
 
 /// Text measurement function signature: `(text, font_handle) -> width_in_pixels`.
 pub type MeasureTextFn<'a> = dyn Fn(&str, FontHandle) -> f32 + 'a;
 
-/// A position within a text element: which element and which character offset.
-#[derive(Debug, Clone)]
-pub struct SelectionEndpoint {
-    element: *mut crate::sys::lh_element_t,
-    pub char_index: usize,
-    pub x: f32,
+/// A counted reference that keeps an element alive, independent of its document.
+#[derive(Debug)]
+struct ElementRef {
+    ptr: *mut crate::sys::lh_element_t,
+    owner: *mut crate::sys::lh_element_owner_t,
 }
 
-impl SelectionEndpoint {
-    /// Get the element this endpoint refers to.
-    ///
-    /// # Safety (conceptual)
-    ///
-    /// The returned `Element` is only valid while the parent `Document` is alive.
-    fn element(&self) -> Element<'_> {
+impl ElementRef {
+    fn new(el: &Element<'_>) -> Self {
+        let owner = unsafe { crate::sys::lh_element_ref(el.as_ptr()) };
+        // Only fails without memory: the engine keeps every element in a shared_ptr.
+        assert!(!owner.is_null(), "out of memory");
+        Self {
+            ptr: el.as_ptr(),
+            owner,
+        }
+    }
+
+    fn get(&self) -> Element<'_> {
         Element {
-            ptr: self.element,
+            ptr: self.ptr,
             _phantom: PhantomData,
         }
     }
 }
 
+impl Clone for ElementRef {
+    fn clone(&self) -> Self {
+        Self::new(&self.get())
+    }
+}
+
+impl Drop for ElementRef {
+    fn drop(&mut self) {
+        unsafe { crate::sys::lh_element_unref(self.owner) }
+    }
+}
+
+impl PartialEq for ElementRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr == other.ptr
+    }
+}
+
+/// A position within a text element: which element and which character offset.
+#[derive(Debug, Clone)]
+pub struct SelectionEndpoint {
+    element: ElementRef,
+    pub char_index: usize,
+    pub x: f32,
+}
+
 /// Cached result of a document-order comparison between two elements.
 #[derive(Clone)]
 struct OrderCache {
-    a: *mut crate::sys::lh_element_t,
-    b: *mut crate::sys::lh_element_t,
+    a: ElementRef,
+    b: ElementRef,
     a_before_b: bool,
 }
 
 /// Text selection state for a litehtml document.
 ///
-/// The `'doc` lifetime ties this selection to its parent [`Document`], preventing
-/// use-after-free if the document is dropped while the selection holds element
-/// pointers. Use [`Selection::for_document`] to create a lifetime-bound selection.
+/// Use [`Selection::for_document`] to tie the `'doc` lifetime to a [`Document`]. A
+/// selection from [`Selection::new`] can outlive the document and is empty from then on.
 pub struct Selection<'doc> {
     start: Option<SelectionEndpoint>,
     end: Option<SelectionEndpoint>,
@@ -75,10 +103,7 @@ pub struct Selection<'doc> {
 }
 
 impl<'doc> Selection<'doc> {
-    /// Create an empty (inactive) selection without lifetime enforcement.
-    ///
-    /// Prefer [`Selection::for_document`] to tie the selection lifetime to
-    /// a specific document, preventing use-after-free at compile time.
+    /// Create an empty (inactive) selection that isn't tied to a document's lifetime.
     pub fn new() -> Self {
         Self {
             start: None,
@@ -152,178 +177,102 @@ impl<'doc> Selection<'doc> {
 
     /// Extract the selected text, walking the DOM between start and end.
     ///
-    /// Returns `None` if the selection is not active.
+    /// Returns `None` if the selection is not active, or if the element it starts
+    /// or ends in is no longer part of the document.
     pub fn selected_text(&self) -> Option<String> {
-        let start = self.start.as_ref()?;
-        let end = self.end.as_ref()?;
-
-        // Normalize into document order (use cache if available)
-        let (first, second) = normalize_endpoints(start, end, &self.order_cache);
-        let first_el = first.element();
-        let second_el = second.element();
-
-        // Same element: slice the text
-        if first.element == second.element {
-            let text = first_el.get_text();
-            let (lo, hi) = ordered_indices(first.char_index, second.char_index);
-            return Some(safe_char_slice(&text, lo, hi));
-        }
-
-        // Multi-element: walk from first to second, collecting text
+        let (first, second, leaves) = self.selected_leaves()?;
         let mut result = String::new();
-
-        // Text from first element (from char_index to end)
-        let first_text = first_el.get_text();
-        result.push_str(&safe_char_slice_from(&first_text, first.char_index));
-
-        // Walk intermediate text nodes
-        let mut current = next_text_leaf(&first_el, &second_el);
-        while let Some(ref el) = current {
-            if el.as_ptr() == second.element {
-                break;
+        for leaf in &leaves {
+            let text = leaf.get_text();
+            match (
+                leaf.as_ptr() == first.element.ptr,
+                leaf.as_ptr() == second.element.ptr,
+            ) {
+                (false, false) => result.push_str(&text),
+                (true, false) => result.push_str(&safe_char_slice_from(&text, first.char_index)),
+                (false, true) => result.push_str(&safe_char_slice_to(&text, second.char_index)),
+                (true, true) => {
+                    result.push_str(&safe_char_slice(&text, first.char_index, second.char_index));
+                }
             }
-            result.push_str(&el.get_text());
-            current = next_text_leaf(el, &second_el);
         }
-
-        // Text from second element (from 0 to char_index)
-        let second_text = second_el.get_text();
-        result.push_str(&safe_char_slice_to(&second_text, second.char_index));
-
         Some(result)
     }
 
     /// Highlight rectangles for the current selection.
+    ///
+    /// Empty if the element the selection starts or ends in is no longer part
+    /// of the document.
     pub fn rectangles(&self) -> &[Position] {
+        if self.rectangles.is_empty() || self.selected_leaves().is_none() {
+            return &[];
+        }
         &self.rectangles
+    }
+
+    /// The endpoints in document order and every text leaf from one to the other.
+    fn selected_leaves(
+        &self,
+    ) -> Option<(&SelectionEndpoint, &SelectionEndpoint, Vec<Element<'_>>)> {
+        let start = self.start.as_ref()?;
+        let end = self.end.as_ref()?;
+        let start_first = if start.element == end.element {
+            start.char_index <= end.char_index
+        } else {
+            self.order_cache.as_ref()?.a_before_b
+        };
+        let (first, second) = if start_first {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let leaves = text_leaves(&first.element.get(), &second.element.get())?;
+        Some((first, second, leaves))
     }
 
     /// Recompute highlight rectangles based on current start/end.
     fn recompute_rectangles(&mut self, measure_text: &MeasureTextFn<'_>) {
-        self.rectangles.clear();
+        let mut rectangles = std::mem::take(&mut self.rectangles);
+        rectangles.clear();
 
-        let (start, end) = match (self.start.as_ref(), self.end.as_ref()) {
-            (Some(s), Some(e)) => (s, e),
-            _ => return,
+        let (Some(start), Some(end)) = (&self.start, &self.end) else {
+            return;
         };
 
-        // Update order cache if endpoints changed
-        if start.element != end.element {
-            let needs_update = self
-                .order_cache
-                .as_ref()
-                .is_none_or(|c| c.a != start.element || c.b != end.element);
-            if needs_update {
-                let a_before_b = is_before(&start.element(), &end.element());
-                self.order_cache = Some(OrderCache {
-                    a: start.element,
-                    b: end.element,
-                    a_before_b,
-                });
+        let cached = self
+            .order_cache
+            .as_ref()
+            .is_some_and(|c| c.a == start.element && c.b == end.element);
+        if !cached && start.element != end.element {
+            self.order_cache = Some(OrderCache {
+                a: start.element.clone(),
+                b: end.element.clone(),
+                a_before_b: text_leaves(&start.element.get(), &end.element.get()).is_some(),
+            });
+        }
+
+        if let Some((first, second, leaves)) = self.selected_leaves() {
+            for leaf in &leaves {
+                let from = if leaf.as_ptr() == first.element.ptr {
+                    first.char_index
+                } else {
+                    0
+                };
+                let to = if leaf.as_ptr() == second.element.ptr {
+                    second.char_index
+                } else {
+                    usize::MAX
+                };
+                compute_text_rect(leaf, measure_text, from, to, &mut rectangles);
             }
         }
-
-        // Normalize into document order
-        let (first, second) = normalize_endpoints(start, end, &self.order_cache);
-
-        if first.element == second.element {
-            let el = first.element();
-            compute_text_rect(
-                &el,
-                measure_text,
-                first.char_index,
-                second.char_index,
-                &mut self.rectangles,
-            );
-            return;
-        }
-
-        // First element: from char_index to end of text
-        let first_el = first.element();
-        let first_text = first_el.get_text();
-        let first_len = first_text.chars().count();
-        compute_text_rect(
-            &first_el,
-            measure_text,
-            first.char_index,
-            first_len,
-            &mut self.rectangles,
-        );
-
-        // Intermediate elements: full highlight
-        let second_el = second.element();
-        let mut current = next_text_leaf(&first_el, &second_el);
-        while let Some(ref el) = current {
-            if el.as_ptr() == second.element {
-                break;
-            }
-            let text = el.get_text();
-            let len = text.chars().count();
-            compute_text_rect(el, measure_text, 0, len, &mut self.rectangles);
-            current = next_text_leaf(el, &second_el);
-        }
-
-        // Second element: from 0 to char_index
-        compute_text_rect(
-            &second_el,
-            measure_text,
-            0,
-            second.char_index,
-            &mut self.rectangles,
-        );
+        self.rectangles = rectangles;
     }
 }
 
 impl Default for Selection<'_> {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Document order
-// ---------------------------------------------------------------------------
-
-/// Determine if element `a` comes before `b` in document order.
-/// Walks forward from `a` using `next_text_leaf`; if we reach `b`, then a < b.
-fn is_before(a: &Element<'_>, b: &Element<'_>) -> bool {
-    if a.as_ptr() == b.as_ptr() {
-        return false;
-    }
-    let mut cursor = next_text_leaf(a, b);
-    while let Some(ref el) = cursor {
-        if el.as_ptr() == b.as_ptr() {
-            return true;
-        }
-        cursor = next_text_leaf(el, b);
-    }
-    false
-}
-
-/// Normalize user-order endpoints into document order: returns (first, second).
-///
-/// Uses the cached order result when available to avoid repeated DOM walks.
-fn normalize_endpoints<'a>(
-    a: &'a SelectionEndpoint,
-    b: &'a SelectionEndpoint,
-    cache: &Option<OrderCache>,
-) -> (&'a SelectionEndpoint, &'a SelectionEndpoint) {
-    if a.element == b.element {
-        if a.char_index <= b.char_index {
-            (a, b)
-        } else {
-            (b, a)
-        }
-    } else {
-        let a_before_b = cache
-            .as_ref()
-            .filter(|c| c.a == a.element && c.b == b.element)
-            .map_or_else(|| is_before(&a.element(), &b.element()), |c| c.a_before_b);
-        if a_before_b {
-            (a, b)
-        } else {
-            (b, a)
-        }
     }
 }
 
@@ -368,13 +317,13 @@ fn hit_test_char(
     let text_el = if el.is_text() {
         el
     } else {
-        closest_text_leaf(&el, x, y).or_else(|| first_text_leaf(&el))?
+        closest_text_leaf(&el, x, y).or_else(|| text_leaves_below(&el).into_iter().next())?
     };
 
     let text = text_el.get_text();
     if text.is_empty() || text.trim().is_empty() {
         return Some(SelectionEndpoint {
-            element: text_el.as_ptr(),
+            element: ElementRef::new(&text_el),
             char_index: 0,
             x,
         });
@@ -387,7 +336,7 @@ fn hit_test_char(
     let char_index = find_char_at_x(measure_text, &text, font, local_x);
 
     Some(SelectionEndpoint {
-        element: text_el.as_ptr(),
+        element: ElementRef::new(&text_el),
         char_index,
         x,
     })
@@ -430,23 +379,41 @@ fn find_char_at_x(
 // Tree walking
 // ---------------------------------------------------------------------------
 
-/// Descend to the first text leaf child of `el`.
-fn first_text_leaf<'a>(el: &Element<'a>) -> Option<Element<'a>> {
-    if el.is_text() {
-        return Some(Element {
-            ptr: el.as_ptr(),
+/// Every text leaf from `first` to `last` in document order, both included.
+///
+/// `None` if `last` comes before `first`, or if one of them is no longer part of
+/// its document.
+fn text_leaves<'a>(first: &Element<'a>, last: &Element<'a>) -> Option<Vec<Element<'a>>> {
+    unsafe extern "C" fn collect(ctx: *mut c_void, el: *mut crate::sys::lh_element_t) {
+        let leaves = &mut *(ctx as *mut Vec<Element<'_>>);
+        leaves.push(Element {
+            ptr: el,
             _phantom: PhantomData,
         });
     }
-    let count = el.children_count();
-    for i in 0..count {
-        if let Some(child) = el.child_at(i) {
-            if let Some(leaf) = first_text_leaf(&child) {
-                return Some(leaf);
-            }
-        }
+
+    let mut leaves: Vec<Element<'a>> = Vec::new();
+    let connected = unsafe {
+        crate::sys::lh_element_walk_text(
+            first.as_ptr(),
+            last.as_ptr(),
+            Some(collect),
+            &mut leaves as *mut Vec<Element<'a>> as *mut c_void,
+        )
+    };
+    (connected != 0).then_some(leaves)
+}
+
+/// Every text leaf inside `el`.
+fn text_leaves_below<'a>(el: &Element<'a>) -> Vec<Element<'a>> {
+    let last_child = |el: &Element<'a>| el.child_at(el.children_count().checked_sub(1)?);
+    let Some(mut last) = last_child(el) else {
+        return Vec::new();
+    };
+    while let Some(child) = last_child(&last) {
+        last = child;
     }
-    None
+    text_leaves(el, &last).unwrap_or_default()
 }
 
 /// Returns true if this text element contains only whitespace.
@@ -459,29 +426,14 @@ fn is_whitespace_only(el: &Element<'_>) -> bool {
 /// First filters to text leaves whose placement vertically overlaps or is
 /// closest to `target_y`, then among those picks the one closest to `target_x`.
 fn closest_text_leaf<'a>(el: &Element<'a>, target_x: f32, target_y: f32) -> Option<Element<'a>> {
-    let mut candidates: Vec<(Element<'a>, Position)> = Vec::new();
-
-    fn collect<'a>(el: &Element<'a>, out: &mut Vec<(Element<'a>, Position)>) {
-        if el.is_text() && !is_whitespace_only(el) {
-            let p = placement_for_text(el);
-            out.push((
-                Element {
-                    ptr: el.as_ptr(),
-                    _phantom: PhantomData,
-                },
-                p,
-            ));
-            return;
-        }
-        let count = el.children_count();
-        for i in 0..count {
-            if let Some(child) = el.child_at(i) {
-                collect(&child, out);
-            }
-        }
-    }
-
-    collect(el, &mut candidates);
+    let candidates: Vec<(Element<'a>, Position)> = text_leaves_below(el)
+        .into_iter()
+        .filter(|leaf| !is_whitespace_only(leaf))
+        .map(|leaf| {
+            let p = placement_for_text(&leaf);
+            (leaf, p)
+        })
+        .collect();
     if candidates.is_empty() {
         return None;
     }
@@ -535,66 +487,13 @@ fn closest_text_leaf<'a>(el: &Element<'a>, target_x: f32, target_y: f32) -> Opti
         .map(|(el, _)| el)
 }
 
-/// Maximum ancestor levels to traverse before giving up.
-/// Prevents infinite loops on malformed DOMs.
-const MAX_TREE_DEPTH: usize = 256;
-
-/// Walk to the next text leaf after `el`, stopping before `stop`.
-/// Walks up to the parent, then to the next sibling, then descends.
-/// Gives up after [`MAX_TREE_DEPTH`] ancestor levels to guard against
-/// malformed or extremely deep DOMs.
-fn next_text_leaf<'a>(el: &Element<'a>, stop: &Element<'a>) -> Option<Element<'a>> {
-    let mut current_ptr = el.as_ptr();
-
-    for _ in 0..MAX_TREE_DEPTH {
-        let current = Element {
-            ptr: current_ptr,
-            _phantom: PhantomData,
-        };
-        let parent = current.parent()?;
-        let sibling_count = parent.children_count();
-
-        // Find current's index among parent's children
-        let mut found_idx = None;
-        for i in 0..sibling_count {
-            if let Some(child) = parent.child_at(i) {
-                if child.as_ptr() == current_ptr {
-                    found_idx = Some(i);
-                    break;
-                }
-            }
-        }
-
-        if let Some(idx) = found_idx {
-            for i in (idx + 1)..sibling_count {
-                if let Some(sibling) = parent.child_at(i) {
-                    if sibling.as_ptr() == stop.as_ptr() {
-                        return Some(sibling);
-                    }
-                    if let Some(leaf) = first_text_leaf(&sibling) {
-                        if leaf.as_ptr() == stop.as_ptr() {
-                            return Some(leaf);
-                        }
-                        return Some(leaf);
-                    }
-                }
-            }
-        }
-
-        // No more siblings at this level, walk up
-        current_ptr = parent.as_ptr();
-    }
-
-    None
-}
-
 // ---------------------------------------------------------------------------
 // Rectangle computation
 // ---------------------------------------------------------------------------
 
 /// Compute a highlight rectangle for a character range within a single text element.
 ///
-/// Uses the element's render-engine placement directly.
+/// An element selected in full is highlighted at its placement, without measuring.
 fn compute_text_rect(
     el: &Element<'_>,
     measure_text: &MeasureTextFn<'_>,
@@ -612,15 +511,17 @@ fn compute_text_rect(
         return;
     }
     let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
+    let lo = lo.min(chars.len());
+    let hi = hi.min(chars.len());
+
+    let own_placement = el.placement();
+    if lo == 0 && hi == chars.len() && own_placement.width > 0.0 {
+        out.push(own_placement);
         return;
     }
 
     let font = font_for_text(el);
     let placement = placement_for_text(el);
-
-    let lo = lo.min(chars.len());
-    let hi = hi.min(chars.len());
 
     let start_px = if lo == 0 {
         0.0
@@ -1220,6 +1121,54 @@ mod tests {
             fwd_text, bwd_text,
             "backward selection should produce the same text as forward"
         );
+    }
+
+    #[test]
+    fn test_selected_text_follows_document_order() {
+        let mut container = TestContainer::new();
+        let html = "<style>body{margin:0}q::before{content:'<<'}q::after{content:'>>'}</style>\
+                    one <q>two</q><br><b>three <i>four</i></b> five";
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        let _ = doc.render(800.0);
+
+        for (from, to) in [((1.0, 5.0), (180.0, 25.0)), ((180.0, 25.0), (1.0, 5.0))] {
+            let mut sel = Selection::for_document(&doc);
+            sel.start_at(&doc, &measure_text, from.0, from.1, from.0, from.1);
+            sel.extend_to(&doc, &measure_text, to.0, to.1, to.0, to.1);
+            assert_eq!(
+                sel.selected_text().as_deref(),
+                Some("one <<two>>three four five")
+            );
+        }
+    }
+
+    #[test]
+    fn test_only_partial_and_unplaced_text_is_measured() {
+        let mut container = TestContainer::new();
+        let html = "<body style='margin:0'>first second \
+                    <span style='display:none'>hidden</span> third last";
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        let _ = doc.render(800.0);
+
+        let measured = std::cell::RefCell::new(Vec::new());
+        let measure = |text: &str, font: FontHandle| {
+            measured.borrow_mut().push(text.to_string());
+            measure_text(text, font)
+        };
+        let mut sel = Selection::for_document(&doc);
+        sel.start_at(&doc, &measure, 9.0, 5.0, 9.0, 5.0);
+        sel.extend_to(&doc, &measure, 168.0, 5.0, 168.0, 5.0);
+
+        assert_eq!(
+            sel.selected_text().as_deref(),
+            Some("irst second hidden third la")
+        );
+        let measured = measured.into_inner();
+        assert!(measured.iter().any(|t| t == "hidden"));
+        assert!(!measured.iter().any(|t| t == "second" || t == "third"));
+        assert_eq!(sel.rectangles().len(), 5);
+        assert_eq!(sel.rectangles()[1].x, 48.0);
+        assert_eq!(sel.rectangles()[1].width, 48.0);
     }
 
     // -------------------------------------------------------------------

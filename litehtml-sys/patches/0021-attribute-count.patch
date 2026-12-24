@@ -1,0 +1,48 @@
+Finding duplicate attributes takes quadratic time. Attributes after the first
+1000 of a tag are dropped.
+Not on upstream master.
+
+diff --git a/src/gumbo/include/gumbo/tokenizer.h b/src/gumbo/include/gumbo/tokenizer.h
+index 1e2a2ca..35ae089 100644
+--- a/src/gumbo/include/gumbo/tokenizer.h
++++ b/src/gumbo/include/gumbo/tokenizer.h
+@@ -46,6 +46,9 @@ typedef struct GumboInternalTokenDocType {
+   bool has_system_identifier;
+ } GumboTokenDocType;
+ 
++// Attributes past this many are dropped. Checking for duplicates compares each with all others.
++enum { kGumboMaxAttributes = 1000 };
++
+ // Struct containing all information pertaining to start tag tokens.
+ typedef struct GumboInternalTokenStartTag {
+   GumboTag tag;
+diff --git a/src/gumbo/parser.c b/src/gumbo/parser.c
+index 3adef55..fc1005f 100644
+--- a/src/gumbo/parser.c
++++ b/src/gumbo/parser.c
+@@ -1665,7 +1665,8 @@ static void merge_attributes(
+ 
+   for (unsigned int i = 0; i < token_attr->length; ++i) {
+     GumboAttribute* attr = token_attr->data[i];
+-    if (!gumbo_get_attribute(node_attr, attr->name)) {
++    if (node_attr->length < kGumboMaxAttributes &&
++        !gumbo_get_attribute(node_attr, attr->name)) {
+       // Ownership of the attribute is transferred by this gumbo_vector_add,
+       // so it has to be nulled out of the original token so it doesn't get
+       // double-deleted.
+diff --git a/src/gumbo/tokenizer.c b/src/gumbo/tokenizer.c
+index e890c87..0b350dc 100644
+--- a/src/gumbo/tokenizer.c
++++ b/src/gumbo/tokenizer.c
+@@ -787,6 +787,11 @@ static bool finish_attribute_name(GumboParser* parser) {
+   assert(tag_state->_attributes.capacity);
+ 
+   GumboVector* /* GumboAttribute* */ attributes = &tag_state->_attributes;
++  if (attributes->length >= kGumboMaxAttributes) {
++    reinitialize_tag_buffer(parser);
++    tag_state->_drop_next_attr_value = true;
++    return false;
++  }
+   for (unsigned int i = 0; i < attributes->length; ++i) {
+     GumboAttribute* attr = attributes->data[i];
+     if (strlen(attr->name) == tag_state->_buffer.length &&

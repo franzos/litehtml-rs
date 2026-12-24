@@ -1,0 +1,179 @@
+Nested brackets and functions in CSS, and long or nested selectors, overflow the
+stack. Blocks nested deeper than 100 levels lose their content, and selectors
+with a longer path are invalid. Tokens are moved, as copying them at every level
+takes quadratic time.
+Upstream master moves tokens, but has no limits.
+
+diff --git a/include/litehtml/css_parser.h b/include/litehtml/css_parser.h
+index eb49099..315650e 100644
+--- a/include/litehtml/css_parser.h
++++ b/include/litehtml/css_parser.h
+@@ -12,9 +12,11 @@ class css_parser
+ {
+ 	css_token_vector m_tokens;
+ 	int m_index = 0;
++	int m_nesting = 0;
+ 
+ 	css_token next_token();
+ 	css_token peek_token();
++	void skip_block(char closing_bracket);
+ 
+ public:
+ 	css_parser() {}
+diff --git a/include/litehtml/css_selector.h b/include/litehtml/css_selector.h
+index 57aa284..64dc6c9 100644
+--- a/include/litehtml/css_selector.h
++++ b/include/litehtml/css_selector.h
+@@ -201,6 +201,7 @@ namespace litehtml
+ 	public:
+ 		selector_specificity		m_specificity;
+ 		int							m_order = 0;
++		int							m_depth = 1;
+ 		css_selector::ptr			m_left;
+ 		css_element_selector		m_right;
+ 		css_combinator				m_combinator = combinator_descendant;
+diff --git a/include/litehtml/css_tokenizer.h b/include/litehtml/css_tokenizer.h
+index f4a61af..696cfe9 100644
+--- a/include/litehtml/css_tokenizer.h
++++ b/include/litehtml/css_tokenizer.h
+@@ -108,10 +108,17 @@ struct css_token
+ 		}
+ 	}
+ 
+-	css_token& operator=(const css_token& token)
++	css_token(css_token&& token) noexcept : type(token.type), str(std::move(token.str)), repr(std::move(token.repr))
++	{
++		if (is_component_value()) new(&value) vector(std::move(token.value));
++		else if (type == HASH) hash_type = token.hash_type;
++		else if (type == NUMBER || type == PERCENTAGE || type == DIMENSION) n = token.n;
++	}
++
++	css_token& operator=(css_token token) noexcept
+ 	{
+ 		this->~css_token();
+-		new(this) css_token(token);
++		new(this) css_token(std::move(token));
+ 		return *this;
+ 	}
+ 
+diff --git a/src/css_parser.cpp b/src/css_parser.cpp
+index fb59521..ae4c1a3 100644
+--- a/src/css_parser.cpp
++++ b/src/css_parser.cpp
+@@ -329,31 +329,52 @@ css_token css_parser::consume_simple_block(char opening_bracket)
+ 			// Reconsume the current input token. Consume a component value and append it to the value of the block.
+ 			m_index--;
+ 			css_token val = consume_component_value();
+-			block.value.push_back(val);
++			block.value.push_back(std::move(val));
+ 		}
+ 	}
+ }
+ 
++static const int max_nesting = 100;
++
++// Consumes everything up to and including the closing bracket.
++void css_parser::skip_block(char closing_bracket)
++{
++	string closing(1, closing_bracket);
++
++	while (!closing.empty())
++	{
++		css_token token = next_token();
++
++		if (token.type == EOF) return;
++
++		if (is_one_of(token.type, '{', '[', '(')) closing += mirror((char)token.ch);
++		else if (token.type == FUNCTION)          closing += ')';
++		else if (token.type == closing.back())    closing.pop_back();
++	}
++}
++
+ // https://www.w3.org/TR/css-syntax-3/#consume-component-value
+ css_token css_parser::consume_component_value()
+ {
+ 	// Consume the next input token.
+ 	css_token token = next_token();
+ 
+-	switch (token.type)
+-	{
+-		// If the current input token is a <{-token>, <[-token>, or <(-token>, consume a simple block and return it.
+-	case '{': case '[': case '(':
+-		return consume_simple_block((char)token.ch);
+-
+-		// Otherwise, if the current input token is a <function-token>, consume a function and return it.
+-	case FUNCTION:
+-		return consume_function(token.name);
+-
+-		// Otherwise, return the current input token.
+-	default:
++	bool function = token.type == FUNCTION;
++	if (!function && !is_one_of(token.type, '{', '[', '('))
+ 		return token;
++
++	if (m_nesting == max_nesting)
++	{
++		skip_block(function ? ')' : mirror((char)token.ch));
++		return function ? css_token(CV_FUNCTION, token.name) : css_token(css_token_type(-100 - token.ch));
+ 	}
++
++	// If the current input token is a <{-token>, <[-token>, or <(-token>, consume a simple block and return it.
++	// Otherwise, if the current input token is a <function-token>, consume a function and return it.
++	m_nesting++;
++	css_token value = function ? consume_function(token.name) : consume_simple_block((char)token.ch);
++	m_nesting--;
++	return value;
+ }
+ 
+ // https://www.w3.org/TR/css-syntax-3/#consume-function
+@@ -380,7 +401,7 @@ css_token css_parser::consume_function(const string& name)
+ 			// Reconsume the current input token. Consume a component value and append the returned value to the function’s value.
+ 			m_index--;
+ 			css_token val = consume_component_value();
+-			function.value.push_back(val);
++			function.value.push_back(std::move(val));
+ 		}
+ 	}
+ }
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index 56a11e3..d9ca89e 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -619,6 +619,21 @@ int parse_combinator(const css_token_vector& tokens, int& index)
+ 	return ws ? ' ' : 0;
+ }
+ 
++static const int max_selector_depth = 100;
++
++// Matching and destroying a selector recurse through m_left and the selector lists.
++static bool limit_depth(css_selector& selector)
++{
++	int depth = selector.m_left ? selector.m_left->m_depth : 0;
++	for (const auto& attr : selector.m_right.m_attrs)
++	{
++		for (const auto& sel : attr.selector_list)
++			depth = std::max(depth, sel->m_depth);
++	}
++	selector.m_depth = depth + 1;
++	return selector.m_depth <= max_selector_depth;
++}
++
+ css_selector::ptr parse_complex_selector(const css_token_vector& tokens, document_mode mode)
+ {
+ 	int index = 0;
+@@ -628,6 +643,7 @@ css_selector::ptr parse_complex_selector(const css_token_vector& tokens, documen
+ 
+ 	auto selector = make_shared<css_selector>();
+ 	selector->m_right = *sel;
++	if (!limit_depth(*selector)) return nullptr;
+ 
+ 	// NOTE: all the whitespace is handled by parse_combinator, that's why skip_whitespace is never called in the loop
+ 	// NOTE: parse_complex_selector is different from most other parse_xxx functions in that it's required
+@@ -651,6 +667,7 @@ css_selector::ptr parse_complex_selector(const css_token_vector& tokens, documen
+ 		new_selector->m_left = selector;
+ 		new_selector->m_right = *sel;
+ 		new_selector->m_combinator = (css_combinator)combinator;
++		if (!limit_depth(*new_selector)) return nullptr;
+ 		selector = new_selector;
+ 	}
+ }

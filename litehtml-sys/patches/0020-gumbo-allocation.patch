@@ -1,0 +1,22 @@
+gumbo writes through the result of malloc without checking it. A failed
+allocation aborts.
+Not on upstream master.
+
+diff --git a/src/gumbo/parser.c b/src/gumbo/parser.c
+index 04f8259..3adef55 100644
+--- a/src/gumbo/parser.c
++++ b/src/gumbo/parser.c
+@@ -55,7 +55,12 @@ static GumboInsertionMode get_current_template_insertion_mode(
+ static bool handle_in_template(GumboParser*, GumboToken*);
+ static void destroy_node(GumboParser*, GumboNode*);
+ 
+-static void* malloc_wrapper(void* unused, size_t size) { return malloc(size); }
++static void* malloc_wrapper(void* unused, size_t size) {
++  void* ptr = malloc(size);
++  // Callers don't check for NULL.
++  if (!ptr && size > 0) abort();
++  return ptr;
++}
+ 
+ static void free_wrapper(void* unused, void* ptr) { free(ptr); }
+ 

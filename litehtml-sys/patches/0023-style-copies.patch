@@ -1,0 +1,200 @@
+Every element keeps a list of the rules that match it and a copy of their
+declarations. Both take their size from the units var() uses; once they are used
+up, further rules are ignored. Drops backgrounds with more than 1000 layers and
+gradients with more than 1000 color stops.
+Not on upstream master.
+
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index 0c88887..b545e41 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -149,6 +149,9 @@ namespace litehtml
+ 		{}
+ 
+ 		void compute(const html_tag* el, const std::shared_ptr<document>& doc);
++		// Strings that every element copies from its parent.
++		size_t inherited_text_size() const;
++		void drop_inherited_text();
+ 		std::vector<std::tuple<string, string>> dump_get_attrs();
+ 
+ 		element_position get_position() const;
+@@ -554,6 +557,15 @@ namespace litehtml
+ 		m_list_style_position = mListStylePosition;
+ 	}
+ 
++	inline size_t css_properties::inherited_text_size() const
++	{
++		return m_font_family.size() + m_list_style_image.size() + m_list_style_image_baseurl.size() + m_text_emphasis_style.size() + m_cursor.size();
++	}
++	inline void css_properties::drop_inherited_text()
++	{
++		for(auto* text : {&m_font_family, &m_list_style_image, &m_list_style_image_baseurl, &m_text_emphasis_style, &m_cursor}) string().swap(*text);
++	}
++
+ 	inline const string& css_properties::get_list_style_image() const { return m_list_style_image; }
+ 	inline void css_properties::set_list_style_image(const string& url) { m_list_style_image = url; }
+ 
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 32738b5..bc3e2bb 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -29,6 +29,7 @@ namespace litehtml
+ 		string_map				m_attrs;
+ 		vector<string_id>		m_pseudo_classes;
+ 		int						m_var_units = 0; // taken from document::style_units()
++		int						m_rule_units = 0; // the same for m_used_styles
+ 
+ 		void			select_all(const css_selector& selector, elements_list& res) override;
+ 		void			return_style_units(int& units);
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index f4be211..909f142 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -49,6 +49,7 @@ namespace litehtml
+ 		typedef std::vector<style::ptr>		vector;
+ 	private:
+ 		props_map							m_properties;
++		size_t								m_units = 0; // size of the parsed declarations
+ 		static std::map<string_id, string>	m_valid_values;
+ 	public:
+ 		void add(const css_token_vector& tokens, const string& baseurl = "", document_container* container = nullptr);
+@@ -60,6 +61,8 @@ namespace litehtml
+ 		const property_value& get_property(string_id name) const;
+ 
+ 		void combine(const style& src);
++		// in units of document::style_units()
++		size_t units() const { return m_units; }
+ 		void clear()
+ 		{
+ 			m_properties.clear();
+diff --git a/src/gradient.cpp b/src/gradient.cpp
+index b7c7883..a2ec89a 100644
+--- a/src/gradient.cpp
++++ b/src/gradient.cpp
+@@ -201,11 +201,13 @@ bool parse_color_stop(const css_token_vector& tokens, vector<gradient::color_sto
+ 	return false;
+ }
+ 
++static const size_t max_color_stops = 1000;
++
+ // <color-stop-list> = <color-stop> , [ <color-hint>? , <color-stop> ]#
+ template<class T> // T == css_length or float
+ bool parse_color_stop_list(const vector<css_token_vector>& list, gradient& grad, document_container* container)
+ {
+-	if (list.size() < 2) // at least two color-stops must be present
++	if (list.size() < 2 || list.size() > max_color_stops) // at least two color-stops must be present
+ 		return false;
+ 
+ 	if (!parse_color_stop<T>(list[0], grad.m_colors, container))
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 583f01f..d793f12 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -37,6 +37,7 @@ litehtml::html_tag::html_tag(const element::ptr& parent, const string& style) :
+ litehtml::html_tag::~html_tag()
+ {
+ 	return_style_units(m_var_units);
++	return_style_units(m_rule_units);
+ }
+ 
+ bool litehtml::html_tag::appendChild(const element::ptr &el)
+@@ -187,6 +188,9 @@ litehtml::element::ptr litehtml::html_tag::select_one( const css_selector& selec
+ 
+ void litehtml::html_tag::apply_stylesheet( const litehtml::css& stylesheet )
+ {
++	const auto doc = get_document();
++	if(doc->style_units() == 0) return;
++
+ 	for(const auto& sel : stylesheet.selectors())
+ 	{
+ 		// optimization
+@@ -207,6 +211,8 @@ void litehtml::html_tag::apply_stylesheet( const litehtml::css& stylesheet )
+ 
+ 		if(apply != select_no_match)
+ 		{
++			if(!doc->spend_style_units(1 + sel->m_style->units(), m_rule_units)) break;
++
+ 			used_selector::ptr us = std::make_unique<used_selector>(sel, false);
+ 
+ 			if(sel->is_media_valid())
+@@ -367,6 +373,7 @@ void litehtml::html_tag::compute_styles(bool recursive)
+ 	doc->style_units() -= m_var_units;
+ 
+ 	m_css.compute(this, doc);
++	if(!doc->spend_style_units(m_css.inherited_text_size() / 32, m_var_units)) m_css.drop_inherited_text();
+ 
+ 	if (recursive)
+ 	{
+diff --git a/src/style.cpp b/src/style.cpp
+index eb0c1c6..468d90d 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -114,22 +114,24 @@ std::map<string_id, vector<string_id>> shorthands =
+ };
+ 
+ static const int max_declaration_units = 131072;
++static const size_t max_block_units = 1000000000;
++static const size_t max_background_layers = 1000;
+ static const int max_value_nesting = 100;
+ 
+-// Size in units of document::style_units(). Returns max_declaration_units + 1 if the tokens are too many
++// Size in units of document::style_units(). Returns max + 1 if the tokens are too many
+ // or nested too deeply.
+-static int count_units(const css_token_vector& tokens, int nesting = 0)
++static size_t count_units(const css_token_vector& tokens, size_t max = max_declaration_units, int nesting = 0)
+ {
+-	if (nesting > max_value_nesting || tokens.size() > max_declaration_units) return max_declaration_units + 1;
++	if (nesting > max_value_nesting || tokens.size() > max) return max + 1;
+ 
+ 	size_t count = tokens.size() * 2;
+ 	for (const auto& tok : tokens)
+ 	{
+ 		count += (tok.str.size() + tok.repr.size()) / 32;
+-		if (tok.is_component_value()) count += count_units(tok.value, nesting + 1);
+-		if (count > max_declaration_units) return max_declaration_units + 1;
++		if (tok.is_component_value()) count += count_units(tok.value, max, nesting + 1);
++		if (count > max) return max + 1;
+ 	}
+-	return (int)count;
++	return count;
+ }
+ 
+ void style::add(const string& txt, const string& baseurl, document_container* container)
+@@ -155,6 +157,10 @@ void style::add(const css_token_vector& tokens, const string& baseurl, document_
+ 		// Note: decl.value is already componentized, see consume_qualified_rule and consume_style_block_contents.
+ 		// Note: decl.value may be empty.
+ 		string name = decl.name.substr(0, 2) == "--" ? decl.name : lowcase(decl.name);
++		const size_t units = count_units(decl.value, max_block_units);
++		// Short values of known properties don't add up, long ones are stored in css_properties too.
++		if (name.substr(0, 2) == "--") m_units += 2 + units;
++		else if (units > 32) m_units += units * 2;
+ 		add_property(_id(name), decl.value, baseurl, decl.important, container);
+ 	}
+ }
+@@ -807,7 +813,7 @@ void style::add_four_properties(string_id top_name, T val[4], int n, bool import
+ void style::parse_background(const css_token_vector& tokens, const string& baseurl, bool important, document_container* container)
+ {
+ 	auto layers = parse_comma_separated_list(tokens);
+-	if (layers.empty()) return;
++	if (layers.empty() || layers.size() > max_background_layers) return;
+ 
+ 	web_color color;
+ 	std::vector<image> images;
+@@ -1007,7 +1013,7 @@ bool parse_bg_position(const css_token_vector& tokens, int& index, css_length& x
+ void style::parse_background_image(const css_token_vector& tokens, const string& baseurl, bool important, document_container* container)
+ {
+ 	auto layers = parse_comma_separated_list(tokens);
+-	if (layers.empty()) return;
++	if (layers.empty() || layers.size() > max_background_layers) return;
+ 
+ 	std::vector<image> images;
+ 
+@@ -1677,7 +1683,7 @@ int subst_vars_(string_id name, css_token_vector& tokens, const html_tag* el)
+ 	int count;
+ 	do
+ 	{
+-		count = count_units(tokens);
++		count = (int)count_units(tokens);
+ 		if (substitutions++ > max_var_substitutions || count > max_declaration_units) return max_declaration_units + 1;
+ 	}
+ 	while (subst_var(tokens, el, used_vars));

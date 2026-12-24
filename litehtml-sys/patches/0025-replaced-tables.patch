@@ -1,0 +1,77 @@
+append_children_from_string(replace_existing) kept the replaced tables alive in
+the list of tabular elements, along with their style units and table cells. Drops
+them from the list; a table returns its cells when it is destroyed. Replacing the
+children of an element that isn't rendered dereferenced a null pointer.
+Upstream master rebuilds the render tree instead.
+
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index de9fd1e..ddbe77e 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -50,6 +50,7 @@ namespace litehtml
+ 		typedef std::shared_ptr<document>	ptr;
+ 		typedef std::weak_ptr<document>		weak_ptr;
+ 	private:
++		size_t								m_table_cells = 0; // before the render items, their tables count it down
+ 		std::shared_ptr<element>			m_root;
+ 		std::shared_ptr<render_item>		m_root_render;
+ 		document_container*					m_container;
+@@ -70,7 +71,6 @@ namespace litehtml
+ 		string								m_culture;
+ 		string								m_text;
+ 		document_mode						m_mode = no_quirks_mode;
+-		size_t								m_table_cells = 0;
+ 		int									m_style_units = 25000000;
+ 		int									m_render_budget = 0;
+ 	public:
+diff --git a/include/litehtml/table.h b/include/litehtml/table.h
+index e78a465..2c04a62 100644
+--- a/include/litehtml/table.h
++++ b/include/litehtml/table.h
+@@ -223,6 +223,9 @@ namespace litehtml
+ 			m_bottom_captions_height(0)
+ 		{
+ 		}
++		~table_grid() { m_document_cells -= m_reserved; }
++		table_grid(const table_grid&) = delete;
++		table_grid& operator=(const table_grid&) = delete;
+ 
+ 		void			clear();
+ 		bool			reserve(size_t rows, size_t cols);
+diff --git a/src/document.cpp b/src/document.cpp
+index d3d52bd..5546259 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -859,7 +859,6 @@ bool document::media_changed()
+ 		m_root->clear_renders();
+ 		// Items of the old tree can lack the parent that fix_table_parent() dereferences.
+ 		m_tabular_elements.clear();
+-		m_table_cells = 0;
+ 		m_root_render = m_root->create_render_item(nullptr);
+ 		fix_tables_layout();
+ 		if (m_root_render)
+@@ -1136,8 +1135,11 @@ void document::append_children_from_string(element& parent, const char* str, boo
+ 
+ 	if (replace_existing)
+ 	{
++		// The list owns the items, and through them the elements.
++		auto parent_el = parent.shared_from_this();
++		m_tabular_elements.remove_if([&](const auto& item) { return item->src_el()->is_ancestor(parent_el); });
+ 		parent.clearRecursive();
+-		parent_render->children().clear();
++		if (parent_render) parent_render->children().clear();
+ 	}
+ 
+ 	// Let's process created elements tree
+diff --git a/src/table.cpp b/src/table.cpp
+index f34f394..61d96f4 100644
+--- a/src/table.cpp
++++ b/src/table.cpp
+@@ -451,6 +451,7 @@ void litehtml::table_grid::clear()
+ 	m_rows_count	= 0;
+ 	m_cols_count	= 0;
+ 	m_full			= false;
++	m_document_cells -= m_reserved;
+ 	m_reserved		= 0;
+ 	m_cells.clear();
+ 	m_span_ends.clear();

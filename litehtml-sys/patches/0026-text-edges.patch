@@ -1,0 +1,78 @@
+Adjacent texts were drawn with a gap or an overlap: justified lines moved the items
+apart, even within a word at the start or end of an inline element, and the width of
+a text was rounded without its position. The spaces get the extra width instead.
+Upstream master has both.
+
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index a374993..ad42619 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -111,7 +111,10 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position
+ 	position pos = ri->pos();
+ 	pos.x	+= x;
+ 	pos.y	+= y;
++	// Round the edges, not the width, so that adjacent texts meet
++	const pixel_t right = std::round(pos.x + pos.width);
+ 	pos.round();
++	pos.width = right - pos.x;
+ 
+ 	if(pos.does_intersect(clip))
+ 	{
+diff --git a/src/line_box.cpp b/src/line_box.cpp
+index b445cf9..a29cb35 100644
+--- a/src/line_box.cpp
++++ b/src/line_box.cpp
+@@ -329,8 +329,26 @@ std::list< std::unique_ptr<litehtml::line_box_item> > litehtml::line_box::finish
+ 			shift_x = 0;
+     }
+ 
++	// Spaces take the extra width, and so do words that follow each other without one, like CJK
++	auto can_widen = [this](std::list< std::unique_ptr<line_box_item> >::const_iterator iter)
++	{
++		auto is_text = [](const line_box_item& item)
++		{
++			return item.get_type() == line_box_item::type_text_part && item.get_el()->src_el()->css().get_display() == display_inline_text;
++		};
++		const auto& item = **iter++;
++		if(!is_text(item) || iter == m_items.end()) return false;
++		return item.get_el()->src_el()->is_white_space() || (is_text(**iter) && !(*iter)->get_el()->src_el()->is_white_space());
++	};
++	int widened = 0;
++	if(spacing_x != 0)
++	{
++		for(auto iter = m_items.cbegin(); iter != m_items.cend(); ++iter) widened += can_widen(iter);
++		if(widened == 0) spacing_x = 0;
++	}
++
+     int counter = 0;
+-    float offj  = float(spacing_x) / std::max(1.f, float(m_items.size()) - 1.f);
++    float offj  = float(spacing_x) / float(std::max(1, widened));
+     float cixx  = 0.0f;
+ 
+ 	std::optional<pixel_t> line_height;
+@@ -378,17 +396,20 @@ std::list< std::unique_ptr<litehtml::line_box_item> > litehtml::line_box::finish
+ 	// 2. top/button aligned items are aligned by baseline
+ 	// 3. Calculate top and button of the linebox separately for items in baseline
+ 	//    and for top and bottom aligned items
+-    for (const auto& lbi : m_items)
++    for (auto iter = m_items.cbegin(); iter != m_items.cend(); ++iter)
+ 	{
++		const auto& lbi = *iter;
+ 		// Apply text-align-justify
+ 		m_rendered_width.natural_width += lbi->get_rendered_min_width();
+ 		m_rendered_width.min_width		= std::max(m_rendered_width.min_width, lbi->get_rendered_min_width());
+-		if (spacing_x != 0 && counter)
++		if (spacing_x != 0)
+ 		{
+-			cixx += offj;
+-			if ((counter + 1) == int(m_items.size()))
+-				cixx += 0.99f;
+ 			lbi->pos().x += (pixel_t) cixx;
++			if (can_widen(iter))
++			{
++				lbi->pos().width += (pixel_t) offj;
++				cixx += offj;
++			}
+ 		}
+ 		counter++;
+ 		if ((m_text_align == text_align_right || spacing_x != 0) && counter == int(m_items.size()))

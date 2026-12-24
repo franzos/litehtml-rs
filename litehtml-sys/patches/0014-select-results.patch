@@ -1,0 +1,302 @@
+Matching a selector retries its left part for every ancestor or sibling, which
+takes exponential time with several combinators or nested :nth-child(n of S).
+A search ends once an ancestor is missing, as going on can't find it, and nested
+results that were expensive are kept while the outermost call runs.
+Not on upstream master.
+
+diff --git a/include/litehtml/css_selector.h b/include/litehtml/css_selector.h
+index 64dc6c9..a26a34a 100644
+--- a/include/litehtml/css_selector.h
++++ b/include/litehtml/css_selector.h
+@@ -202,6 +202,7 @@ namespace litehtml
+ 		selector_specificity		m_specificity;
+ 		int							m_order = 0;
+ 		int							m_depth = 1;
++		bool						m_has_list = false; // m_right contains a selector list
+ 		css_selector::ptr			m_left;
+ 		css_element_selector		m_right;
+ 		css_combinator				m_combinator = combinator_descendant;
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 7f3938f..a70980f 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -79,6 +79,7 @@ namespace litehtml
+ 		int					select(const string& selector) override;
+ 		int					select(const css_selector& selector, bool apply_pseudo = true) override;
+ 		int					select(const css_element_selector& selector, bool apply_pseudo = true) override;
++		int					select_left(const css_selector& selector, int right_res, bool apply_pseudo);
+ 		int					select_pseudoclass(const css_attribute_selector& sel);
+ 		int					select_attribute(const css_attribute_selector& sel);
+ 
+@@ -97,6 +98,7 @@ namespace litehtml
+ 		void				get_content_size(size& sz, pixel_t max_width) override;
+ 		void				add_style(const style& style) override;
+ 
++		element::ptr		find_first_child(const css_selector& selector, bool apply_pseudo, int& res);
+ 		bool				is_nth_child(const element::ptr& el, int num, int off, bool of_type, const css_selector::vector& selector_list) const override;
+ 		bool				is_nth_last_child(const element::ptr& el, int num, int off, bool of_type, const css_selector::vector& selector_list) const override;
+ 		bool				is_only_child(const element::ptr& el, bool of_type) const override;
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index d9ca89e..7a630d9 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -628,7 +628,10 @@ static bool limit_depth(css_selector& selector)
+ 	for (const auto& attr : selector.m_right.m_attrs)
+ 	{
+ 		for (const auto& sel : attr.selector_list)
++		{
++			selector.m_has_list = true;
+ 			depth = std::max(depth, sel->m_depth);
++		}
+ 	}
+ 	selector.m_depth = depth + 1;
+ 	return selector.m_depth <= max_selector_depth;
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 2b494b7..72c007c 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -1,4 +1,5 @@
+ #include <algorithm>
++#include <unordered_map>
+ 
+ #include "html.h"
+ #include "html_tag.h"
+@@ -367,6 +368,84 @@ bool litehtml::html_tag::is_white_space() const
+ 	return false;
+ }
+ 
++struct select_key
++{
++	const html_tag* el;
++	const css_selector* selector;
++	bool apply_pseudo;
++	bool children; // find_first_child() instead of select()
++
++	bool operator==(const select_key& key) const
++	{
++		return el == key.el && selector == key.selector && apply_pseudo == key.apply_pseudo && children == key.children;
++	}
++};
++
++struct select_key_hash
++{
++	size_t operator()(const select_key& key) const
++	{
++		return (std::hash<const void*>()(key.el) * 31 + std::hash<const void*>()(key.selector)) * 4 + key.apply_pseudo * 2 + key.children;
++	}
++};
++
++struct known_select
++{
++	int res;
++	bool no_ancestor;
++	element::ptr el; // the match for find_first_child()
++};
++
++// Results that take fewer calls than this are cheaper to compute again than to keep.
++static const size_t min_stored_calls = 10;
++static const size_t max_stored_results = 1000000;
++
++// Results of nested select() calls, kept until the outermost call returns or throws.
++class select_scope
++{
++	static thread_local size_t calls;
++	static thread_local std::unordered_map<select_key, known_select, select_key_hash> results;
++
++	const size_t start;
++
++public:
++	// Set if a match failed because an ancestor is missing, which other siblings and elements
++	// further up miss as well. False after a match.
++	static thread_local bool no_ancestor;
++
++	select_scope() : start(calls) { calls++; }
++	static void count() { calls++; }
++	~select_scope()
++	{
++		if(start != 0) return;
++		calls = 0;
++		if(!results.empty()) free_results();
++	}
++	static bool busy() { return calls >= min_stored_calls; }
++
++	const known_select* find(const select_key& key) const
++	{
++		if(results.empty()) return nullptr;
++		auto it = results.find(key);
++		if(it == results.end()) return nullptr;
++		no_ancestor = it->second.no_ancestor;
++		return &it->second;
++	}
++	void store(const select_key& key, int res, const element::ptr& el = nullptr)
++	{
++		if(start == 0 || calls - start < min_stored_calls) return;
++		if(results.size() == max_stored_results) free_results();
++		results.emplace(key, known_select{res, no_ancestor, el});
++	}
++
++private:
++	static void free_results() { decltype(results)().swap(results); } // clear() keeps the buckets
++};
++
++thread_local bool select_scope::no_ancestor = false;
++thread_local size_t select_scope::calls = 0;
++thread_local std::unordered_map<select_key, known_select, select_key_hash> select_scope::results;
++
+ int	html_tag::select(const css_selector::vector& selector_list, bool apply_pseudo)
+ {
+ 	for (auto sel : selector_list)
+@@ -386,7 +465,35 @@ int litehtml::html_tag::select(const string& selector)
+ 
+ int litehtml::html_tag::select(const css_selector& selector, bool apply_pseudo)
+ {
+-	int right_res = select(selector.m_right, apply_pseudo);
++	int right_res = select_no_match;
++	if(!selector.m_has_list)
++	{
++		right_res = select(selector.m_right, apply_pseudo);
++		if(right_res == select_no_match || !selector.m_left)
++		{
++			return right_res;
++		}
++	}
++
++	// Nested calls ask for the same results exponentially often.
++	select_scope scope;
++	const select_key key = {this, &selector, apply_pseudo, false};
++	if(const auto* known = scope.find(key))
++	{
++		return known->res;
++	}
++	if(selector.m_has_list)
++	{
++		right_res = select(selector.m_right, apply_pseudo);
++	}
++	select_scope::no_ancestor = false;
++	int res = select_left(selector, right_res, apply_pseudo);
++	scope.store(key, res);
++	return res;
++}
++
++int litehtml::html_tag::select_left(const css_selector& selector, int right_res, bool apply_pseudo)
++{
+ 	if(right_res == select_no_match)
+ 	{
+ 		return select_no_match;
+@@ -717,6 +824,7 @@ element::ptr html_tag::find_ancestor(const css_selector& selector, bool apply_ps
+ 	element::ptr el_parent = parent();
+ 	if (!el_parent)
+ 	{
++		select_scope::no_ancestor = true;
+ 		return nullptr;
+ 	}
+ 	int res = el_parent->select(selector, apply_pseudo);
+@@ -734,6 +842,10 @@ element::ptr html_tag::find_ancestor(const css_selector& selector, bool apply_ps
+ 		}
+ 		return el_parent;
+ 	}
++	if(select_scope::no_ancestor)
++	{
++		return nullptr;
++	}
+ 	return el_parent->find_ancestor(selector, apply_pseudo, is_pseudo);
+ }
+ 
+@@ -1215,6 +1327,7 @@ bool html_tag::is_nth_child(const element::ptr& el, int num, int off, bool of_ty
+ 	{
+ 		if(child->css().get_display() != display_inline_text)
+ 		{
++			if(!selector_list.empty()) select_scope::count();
+ 			if( (!of_type && selector_list.empty()) ||
+ 				(of_type && child->tag() == el->tag()) || child->select(selector_list) )
+ 			{
+@@ -1248,6 +1361,7 @@ bool html_tag::is_nth_last_child(const element::ptr& el, int num, int off, bool
+ 	{
+ 		if((*child)->css().get_display() != display_inline_text)
+ 		{
++			if(!selector_list.empty()) select_scope::count();
+ 			if( (!of_type && selector_list.empty()) ||
+ 				(of_type && (*child)->tag() == el->tag()) || (*child)->select(selector_list) )
+ 			{
+@@ -1311,8 +1425,81 @@ litehtml::element::ptr litehtml::html_tag::find_adjacent_sibling( const element:
+ 	return nullptr;
+ }
+ 
++element::ptr html_tag::find_first_child(const css_selector& selector, bool apply_pseudo, int& res)
++{
++	select_scope scope;
++	const select_key key = {this, &selector, apply_pseudo, true};
++	if(const auto* known = scope.find(key))
++	{
++		res = known->res;
++		return known->el;
++	}
++
++	const bool general = selector.m_left && selector.m_combinator == combinator_general_sibling;
++	const bool adjacent = selector.m_left && selector.m_combinator == combinator_adjacent_sibling;
++
++	res = select_no_match;
++	int left_res = select_no_match;
++	element::ptr ret, prev, left;
++	if(general)
++	{
++		// The first "a ~ b" is the first b after the first a.
++		left = find_first_child(*selector.m_left, apply_pseudo, left_res);
++		if(!left) return nullptr;
++	}
++	bool search = !general;
++	for(const auto& e : m_children)
++	{
++		if(e->css().get_display() == display_inline_text) continue;
++		if(!search)
++		{
++			search = e == left;
++			continue;
++		}
++		select_scope::count();
++		if(general || adjacent)
++		{
++			res = e->select(selector.m_right, apply_pseudo);
++			select_scope::no_ancestor = false;
++			if(adjacent && res != select_no_match)
++			{
++				left_res = prev ? prev->select(*selector.m_left, apply_pseudo) : select_no_match;
++				if(left_res == select_no_match) res = select_no_match;
++			}
++		} else
++		{
++			res = e->select(selector, apply_pseudo);
++		}
++		if(res != select_no_match)
++		{
++			res |= left_res & select_match_pseudo_class;
++			ret = e;
++			break;
++		}
++		if(select_scope::no_ancestor) break;
++		prev = e;
++	}
++	scope.store(key, res, ret);
++	return ret;
++}
++
+ litehtml::element::ptr litehtml::html_tag::find_sibling(const element::ptr& el, const css_selector& selector, bool apply_pseudo /*= true*/, bool* is_pseudo /*= 0*/)
+ {
++	if(selector.m_left || select_scope::busy())
++	{
++		int first_res = select_no_match;
++		element::ptr first = find_first_child(selector, apply_pseudo, first_res);
++		for(auto it = m_children.begin(); first && *it != el; ++it)
++		{
++			if(*it == first)
++			{
++				if(is_pseudo) *is_pseudo = (first_res & select_match_pseudo_class) != 0;
++				return first;
++			}
++		}
++		return nullptr;
++	}
++
+ 	element::ptr ret = nullptr;
+ 	for(auto& e : m_children)
+ 	{

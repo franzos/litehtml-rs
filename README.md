@@ -16,7 +16,7 @@ Rust bindings for [litehtml](https://github.com/litehtml/litehtml) -- a lightwei
 
 The `litehtml` crate has these feature flags:
 
-- **`vendored`** (default) -- compile litehtml from bundled source. Disable to link against a system-installed litehtml (set `LITEHTML_DIR` or ensure headers/lib are on the search path).
+- **`vendored`** (default) -- compile litehtml from bundled source. Disable to link against a system-installed litehtml (set `LITEHTML_DIR` or ensure headers/lib are on the search path). A system litehtml doesn't have the fixes in `litehtml-sys/patches`, so don't use it for untrusted HTML.
 - **`pixbuf`** -- CPU-based pixel buffer backend using `tiny-skia` and `cosmic-text`. Gives you `PixbufContainer` and `render_to_rgba()`.
 - **`html`** -- General-purpose HTML utilities: encoding detection, sanitization, `data:`/`cid:` URI resolution, legacy attribute preprocessing, and a `prepare_html` pipeline.
 - **`email`** -- Email-specific defaults on top of `html`: `EMAIL_MASTER_CSS` and a `prepare_email_html` convenience wrapper.
@@ -106,9 +106,11 @@ let prepared = prepare_html(raw_bytes, Some(&cid_resolver), None);
 // prepared.images -- resolved data:/cid: images
 ```
 
-This handles encoding detection (UTF-8, Windows-1252, ISO-8859-1), strips dangerous elements (`<script>`, `<iframe>`, event handlers), resolves inline images, and preprocesses legacy attributes (`bgcolor` on `<body>`, `cellpadding`).
+This handles encoding detection (UTF-8, Windows-1252, ISO-8859-1), strips dangerous elements (`<script>`, `<iframe>`, event handlers), resolves inline images, and preprocesses the legacy `bgcolor` attribute on `<body>`.
 
-Remote image fetching is off by default. Pass a `url_fetcher` closure as the third argument to opt in with your own HTTP client.
+`sanitize_html` removes active content before litehtml renders the page. It's not an XSS sanitizer; if a browser will display the output, run a dedicated one on it.
+
+Remote image fetching is off by default. Pass a `url_fetcher` closure as the third argument to opt in with your own HTTP client. It's only called for `http:` and `https:` URLs, not for relative ones.
 
 ## Email rendering
 
@@ -120,11 +122,28 @@ use litehtml::email::{prepare_email_html, EMAIL_MASTER_CSS};
 let prepared = prepare_email_html(raw_bytes, Some(&cid_resolver), None);
 ```
 
-`EMAIL_MASTER_CSS` provides an email user-agent stylesheet (body reset, responsive images, table normalization, MSO workarounds).
+`EMAIL_MASTER_CSS` is litehtml's default stylesheet plus email rules (body reset, responsive images, table normalization, MSO workarounds). Pass it to `Document::from_html` as `master_css`, which replaces the default.
 
 ## Integration guide
 
 When building on `PixbufContainer`, there are a few things litehtml expects you to handle yourself. The `browse` example demonstrates all of these patterns -- see `litehtml/examples/browse.rs`.
+
+### Untrusted input
+
+Parsing, styles, layout and drawing have fixed limits, so that a small hostile page can't take the process down or keep it busy for minutes. Past a limit, the rest of the content is left out:
+
+| What | Limit |
+|------|-------|
+| Open elements (nesting) | 512 |
+| Parsed nodes | 1 million |
+| Table cells per document | 1 million |
+| Stylesheet imports per document | 256 |
+| Layout steps per `render()` | 10 million |
+| Font size | 2000 px |
+| Image | 16,384 px per side, 256 MiB decoded |
+| All images in a `PixbufContainer` | 512 MiB decoded |
+
+Memory still grows with the size of the input, so limit that yourself; see [SECURITY.md](SECURITY.md). The page height comes from the content too, so clamp it before you allocate a buffer for it. The examples stop at 32,768 px.
 
 ### Render lifecycle
 
@@ -136,8 +155,8 @@ from_html()  →  render()  →  [fetch images]  →  render()  →  draw()
    + CSS import                                   (sizes changed)
 ```
 
-1. **`from_html()`** parses HTML and calls `import_css` for each `<link rel="stylesheet">`. CSS fetching is synchronous -- return the CSS content directly.
-2. **`render(width)`** runs layout. During layout, `load_image` is called for each `<img>`. Images aren't loaded yet, so elements get zero-sized placeholders.
+1. **`from_html()`** parses HTML, calls `import_css` for each `<link rel="stylesheet">` and `load_image` for each image. CSS fetching is synchronous -- return the CSS content directly.
+2. **`render(width)`** runs layout. Images aren't loaded yet, so elements get zero-sized placeholders.
 3. **Fetch images** yourself, then call `load_image_data()` to hand the decoded bytes back.
 4. **`render()` again** -- now that image dimensions are known, layout shifts to accommodate them. New images may be discovered after re-layout (e.g. in previously collapsed containers), so loop until `take_pending_images()` returns empty.
 5. **`draw()`** rasterizes into the pixel buffer.
@@ -146,7 +165,7 @@ from_html()  →  render()  →  [fetch images]  →  render()  →  draw()
 
 Override `import_css` on your container to fetch external stylesheets. The method takes `&self`, so use `RefCell` for any mutable state (cache, HTTP client).
 
-The `baseurl` parameter is the URL context for resolution -- for top-level `<link>` stylesheets it's the page URL, but for nested `@import` within CSS files it's the importing stylesheet's URL. Always resolve against `baseurl`, not just the page URL. Cache by resolved URL to avoid re-fetching across `from_html()` calls.
+The `baseurl` parameter is the URL context for resolution -- for a `<link>` or `<style>` in the page it's empty, so use the page URL; for an `@import` within a CSS file it's that stylesheet's URL. Cache by resolved URL to avoid re-fetching across `from_html()` calls.
 
 Return `(css_text, Some(resolved_url))` so litehtml uses the resolved URL as the base for relative references (`url(...)`, nested `@import`) inside the stylesheet.
 
@@ -164,7 +183,7 @@ fn import_css(&self, url: &str, baseurl: &str) -> (String, Option<String>) {
 
 ### Image loading
 
-litehtml discovers images during layout and notifies you via `load_image()`. The default `PixbufContainer` queues these URLs internally.
+litehtml discovers images while parsing and notifies you via `load_image()`. The default `PixbufContainer` queues these URLs internally.
 
 The `baseurl` parameter matters here too -- images referenced in external stylesheets (e.g. `background: url(...)`) should resolve against that stylesheet's URL, not the page URL. Capture the baseurl in `load_image` and use it when fetching.
 
@@ -186,11 +205,13 @@ for (src, _redraw_on_ready) in &pending {
 // Re-render to incorporate image sizes into layout
 ```
 
+Call `clear_pending_images()` when you navigate, before you load anything for the new page. It also drops the images of the old one.
+
 The `redraw_on_ready` flag indicates whether the image only needs a redraw (decorative, size already known from HTML attributes) or a full re-render (size affects layout). In a GUI, you can use this to decide between a cheap repaint vs. a full layout pass.
 
 ### URL resolution
 
-Relative URLs appear in several callbacks (`import_css`, `load_image`, `on_anchor_click`). Each callback receives a `baseurl` parameter that reflects the URL context -- the page URL, a stylesheet URL, etc. Always resolve against the provided `baseurl`, falling back to the page's base URL only when `baseurl` is empty.
+Relative URLs appear in several callbacks (`import_css`, `load_image`, `on_anchor_click`). The first two receive a `baseurl` parameter with the URL of the stylesheet the reference is in. Always resolve against the provided `baseurl`, falling back to the page's base URL only when `baseurl` is empty.
 
 Track the page's base URL via `set_base_url` (called when a `<base>` tag is encountered). Protocol-relative URLs (`//cdn.example.com/...`) and `data:` URIs are handled automatically by standard URL parsers.
 

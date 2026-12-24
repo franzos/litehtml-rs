@@ -1,0 +1,105 @@
+Every pass over the document recurses once or more per level, so deeply nested
+markup overflows the stack. Parsing stops once 512 elements are open, and
+elements below level 512 are dropped.
+Not on upstream master.
+
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 61734a0..ba7178f 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -121,7 +121,7 @@ namespace litehtml
+ 		uint_ptr	add_font(const font_description& descr, font_metrics* fm);
+ 
+ 		GumboOutput* parse_html(estring str);
+-		void create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root);
++		void create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root, int depth);
+ 		bool update_media_lists(const media_features& features);
+ 		void fix_tables_layout();
+ 		void fix_table_children(const std::shared_ptr<render_item>& el_ptr, style_display disp, const char* disp_str);
+diff --git a/src/document.cpp b/src/document.cpp
+index 40625d9..e34708a 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -70,7 +70,7 @@ document::ptr document::createFromString(
+ 
+ 	// Create litehtml::elements.
+ 	elements_list root_elements;
+-	doc->create_node(output->root, root_elements, true, true);
++	doc->create_node(output->root, root_elements, true, true, 1);
+ 	if (!root_elements.empty())
+ 	{
+ 		doc->m_root = root_elements.back();
+@@ -259,8 +259,13 @@ GumboOutput* document::parse_html(estring str)
+ 	return output;
+ }
+ 
+-void document::create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root)
++// Misnested formatting elements make a tree deeper than gumbo's stack of open elements.
++static const int max_tree_depth = 512;
++
++void document::create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root, int depth)
+ {
++	if(depth > max_tree_depth) return;
++
+ 	auto* node = (GumboNode*)gnode;
+ 	switch (node->type)
+ 	{
+@@ -303,7 +308,7 @@ void document::create_node(void* gnode, elements_list& elements, bool parseTextN
+ 				for (unsigned int i = 0; i < node->v.element.children.length; i++)
+ 				{
+ 					child.clear();
+-					create_node(static_cast<GumboNode*> (node->v.element.children.data[i]), child, parseTextNode, true);
++					create_node(static_cast<GumboNode*> (node->v.element.children.data[i]), child, parseTextNode, true, depth + 1);
+ 					std::for_each(child.begin(), child.end(),
+ 						[&ret](element::ptr& el)
+ 						{
+@@ -317,7 +322,7 @@ void document::create_node(void* gnode, elements_list& elements, bool parseTextN
+ 		{
+ 			for (unsigned int i = 0; i < node->v.element.children.length; i++)
+ 			{
+-				create_node(static_cast<GumboNode*> (node->v.element.children.data[i]), elements, parseTextNode, true);
++				create_node(static_cast<GumboNode*> (node->v.element.children.data[i]), elements, parseTextNode, true, depth);
+ 			}
+ 		}
+ 	}
+@@ -1111,8 +1116,13 @@ void document::append_children_from_string(element& parent, const char* str, boo
+ 
+ 	// Create litehtml::elements.
+ 	elements_list child_elements;
++	int depth = 2;
++	for (auto el = parent.parent(); el; el = el->parent())
++	{
++		depth++;
++	}
+ 	// Create elements excluding the root node
+-	create_node(output->root, child_elements, true, false);
++	create_node(output->root, child_elements, true, false, depth);
+ 
+ 	// Destroy GumboOutput
+ 	gumbo_destroy_output(&kGumboDefaultOptions, output);
+diff --git a/src/gumbo/parser.c b/src/gumbo/parser.c
+index e435a4e..c2f3da4 100644
+--- a/src/gumbo/parser.c
++++ b/src/gumbo/parser.c
+@@ -62,6 +62,9 @@ static void free_wrapper(void* unused, void* ptr) { free(ptr); }
+ const GumboOptions kGumboDefaultOptions = {&malloc_wrapper, &free_wrapper, NULL,
+     8, false, 0, GUMBO_TAG_LAST, GUMBO_NAMESPACE_HTML};
+ 
++// Everything that walks the tree recurses once or more per level.
++static const unsigned int kMaxOpenElements = 512;
++
+ static const GumboStringPiece kDoctypeHtml = GUMBO_STRING("html");
+ static const GumboStringPiece kPublicIdHtml4_0 =
+     GUMBO_STRING("-//W3C//DTD HTML 4.0//EN");
+@@ -4070,7 +4073,10 @@ GumboOutput* gumbo_parse_with_options(
+     assert(loop_count < 1000000000);
+ 
+   } while ((token.type != GUMBO_TOKEN_EOF || state->_reprocess_current_token) &&
+-           !(options->stop_on_first_error && has_error));
++           !(options->stop_on_first_error && has_error) &&
++           // A token waiting to be reprocessed still owns its attributes.
++           (state->_open_elements.length < kMaxOpenElements ||
++               state->_reprocess_current_token));
+ 
+   finish_parsing(&parser);
+   // For API uniformity reasons, if the doctype still has nulls, convert them to

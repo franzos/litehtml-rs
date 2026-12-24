@@ -1,0 +1,182 @@
+Nested tables and flex containers are laid out several times per level,
+which takes exponential time. Each document::render() stops after 10 million
+steps, and items it didn't lay out are not drawn.
+Upstream master caches layouts instead, without a limit.
+
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index dd9696d..4e75762 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -72,6 +72,7 @@ namespace litehtml
+ 		document_mode						m_mode = no_quirks_mode;
+ 		size_t								m_table_cells = 0;
+ 		int									m_style_units = 25000000;
++		int									m_render_budget = 0;
+ 	public:
+ 		document(document_container* objContainer);
+ 		virtual ~document();
+@@ -83,6 +84,7 @@ namespace litehtml
+ 		int&							style_units() { return m_style_units; }
+ 		uint_ptr						get_font(const font_description& descr, font_metrics* fm);
+ 		pixel_t							render(pixel_t max_width, render_type rt = render_all);
++		bool							spend_render_budget(int cost = 1);
+ 		void							draw(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip);
+ 		web_color						get_def_color()	{ return m_def_color; }
+ 		void 							cvt_units(css_length& val, const font_metrics& metrics, pixel_t size) const;
+@@ -141,6 +143,13 @@ namespace litehtml
+ 		return m_root_render;
+ 	}
+ 
++	// Returns false once the budget of the running render() is used up.
++	inline bool document::spend_render_budget(int cost)
++	{
++		m_render_budget = std::max(m_render_budget - cost, 0);
++		return m_render_budget > 0;
++	}
++
+ 	inline void document::add_tabular(const std::shared_ptr<render_item>& el)
+ 	{
+ 		m_tabular_elements.push_back(el);
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index 1b0ab30..b09fd05 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -27,6 +27,7 @@ namespace litehtml
+         margins						                m_borders;
+         position					                m_pos;
+         bool                                        m_skip;
++        bool                                        m_over_budget; // not laid out by the last render()
+         std::vector<std::shared_ptr<render_item>>   m_positioned;
+     	std::shared_ptr<scroll_view>				m_scroll_view;
+ 
+@@ -108,6 +109,16 @@ namespace litehtml
+             return m_skip;
+         }
+ 
++        bool over_budget() const
++        {
++            return m_over_budget;
++        }
++
++        void over_budget(bool val)
++        {
++            m_over_budget = val;
++        }
++
+         void skip(bool val)
+         {
+             m_skip = val;
+@@ -419,7 +430,7 @@ namespace litehtml
+ 
+         bool is_visible() const
+         {
+-            return !(m_skip || src_el()->css().get_display() == display_none || src_el()->css().get_visibility() != visibility_visible);
++            return !(m_skip || m_over_budget || src_el()->css().get_display() == display_none || src_el()->css().get_visibility() != visibility_visible);
+         }
+ 
+ 		bool is_flex_item() const
+diff --git a/src/document.cpp b/src/document.cpp
+index e34708a..d3d52bd 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -500,8 +500,13 @@ uint_ptr document::get_font( const font_description& descr, font_metrics* fm )
+ 	return add_font(descr, fm);
+ }
+ 
++// In calls of render_item::render(), inline items and table cells. Nested tables, flex containers
++// and floats lay out their content several times per level.
++static const int render_budget = 10000000;
++
+ pixel_t document::render( pixel_t max_width, render_type rt )
+ {
++	m_render_budget = render_budget;
+ 	pixel_t ret = 0;
+ 	if(m_root && m_root_render)
+ 	{
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index cfa1de7..a1a5d74 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -248,6 +248,12 @@ void litehtml::render_item_inline_context::place_inline(std::unique_ptr<line_box
+ 		return;
+ 	}
+ 
++	if(item->get_type() != line_box_item::type_text_part || !item->get_el()->src_el()->is_inline_box())
++	{
++		item->get_el()->over_budget(!src_el()->get_document()->spend_render_budget());
++		if(item->get_el()->over_budget()) return;
++	}
++
+ 	if(item->get_type() == line_box_item::type_text_part)
+ 	{
+ 		if(item->get_el()->src_el()->is_inline_box())
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 2be7c7b..3ca778f 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -6,7 +6,8 @@
+ 
+ litehtml::render_item::render_item(std::shared_ptr<element>  _src_el) :
+         m_element(std::move(_src_el)),
+-        m_skip(false)
++        m_skip(false),
++        m_over_budget(false)
+ {
+     document::ptr doc = src_el()->get_document();
+ 	auto fm = css().get_font_metrics();
+@@ -31,11 +32,15 @@ litehtml::rendered_width litehtml::render_item::render(pixel_t x, pixel_t y,
+ 													   const containing_block_context& containing_block_size,
+ 													   formatting_context* fmt_ctx, bool second_pass)
+ {
++	m_over_budget = !src_el()->get_document()->spend_render_budget();
++
+ 	calc_outlines(containing_block_size.width);
+ 
+ 	m_pos.clear();
+ 	m_pos.move_to(x, y);
+ 
++	if(m_over_budget) return {};
++
+ 	pixel_t content_left = content_offset_left();
+ 	pixel_t content_top = content_offset_top();
+ 
+diff --git a/src/render_table.cpp b/src/render_table.cpp
+index c867398..39f1fed 100644
+--- a/src/render_table.cpp
++++ b/src/render_table.cpp
+@@ -17,6 +17,9 @@ litehtml::rendered_width litehtml::render_item_table::_render(pixel_t x, pixel_t
+ 	if(!m_grid)
+ 		return {0, 0};
+ 
++	// Every pass below visits the whole grid, padding included.
++	src_el()->get_document()->spend_render_budget(m_grid->rows_count() * m_grid->cols_count());
++
+ 	containing_block_context self_size = calculate_containing_block_context(containing_block_size);
+ 
+     // Calculate table spacing
+@@ -456,6 +459,7 @@ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t
+     pos.y += y;
+     for (auto& caption : m_grid->captions())
+     {
++        if (caption->over_budget()) continue;
+         if (flag == draw_block)
+         {
+             caption->src_el()->draw(hdc, pos.x, pos.y, clip, caption);
+@@ -471,7 +475,7 @@ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t
+         for (int col = 0; col < m_grid->cols_count(); col++)
+         {
+             table_cell* cell = m_grid->cell(col, row);
+-            if (cell->el)
++            if (cell->el && !cell->el->over_budget())
+             {
+                 if (flag == draw_block)
+                 {
+@@ -497,7 +501,7 @@ void litehtml::render_item_table_row::get_inline_boxes( position::vector& boxes
+ 	position pos;
+ 	for(auto& el : m_children)
+ 	{
+-		if(el->src_el()->css().get_display() == display_table_cell)
++		if(el->src_el()->css().get_display() == display_table_cell && !el->over_budget())
+ 		{
+ 			pos.x		= el->left() + el->margin_left();
+ 			pos.y		= el->top() - m_padding.top - m_borders.top;

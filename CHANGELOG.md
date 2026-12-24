@@ -1,3 +1,31 @@
+## [0.2.7] - 2026-12-24
+
+### Added
+- Fixed limits for hostile input; content past them is left out
+- CI builds on Windows and macOS, tests on the minimum Rust versions
+
+### Changed
+- litehtml v0.10, cosmic-text 0.19, tiny-skia 0.12
+- Minimum Rust is 1.89 for `litehtml`, 1.85 for `litehtml-sys`
+- Text widths, fonts and baselines change; pages without a font use serif
+- Images and gradients follow their CSS size and `background-repeat`
+- `clear_pending_images` also drops loaded images
+- `url_fetcher` only receives `http` and `https` URLs
+- `PreparedHtml::images` URIs have character references decoded
+- `EMAIL_MASTER_CSS` includes the engine's default stylesheet
+- `preprocess_attrs` no longer adds `data-cellpadding`
+- Default `pt_to_px` no longer rounds
+- `litehtml-sys`: opaque handle types are no longer `Copy` or `Clone`
+
+### Fixed
+- Crashes, endless loops and excessive memory use on hostile HTML, CSS and images
+- `Selection` read freed memory after a restyle or a dropped document
+- Bold text fell back to monospace, list numbers sat too low (#1)
+- Build with Visual Studio 2022 (#2)
+- `add_stylesheet` failed to link and ignored `@media`
+- Links had no underline
+- Arabic and Hebrew text was invisible
+
 ## [0.2.6] - 2026-07-01
 
 ### Added

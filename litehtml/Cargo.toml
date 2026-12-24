@@ -1,7 +1,8 @@
 [package]
 name = "litehtml"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
+rust-version = "1.89"
 license = "MIT"
 authors = ["Franz Geffke <mail@gofranz.com>"]
 description = "Safe Rust bindings for litehtml — a lightweight HTML/CSS rendering engine"
@@ -11,26 +12,36 @@ categories = ["rendering", "web-programming"]
 readme = "README.md"
 exclude = ["tests/", "examples/"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["vendored"]
 vendored = ["litehtml-sys/vendored"]
-pixbuf = ["tiny-skia", "cosmic-text", "image"]
+pixbuf = ["tiny-skia", "cosmic-text", "image", "swash", "unicode-script"]
 html = ["encoding_rs", "base64"]
 email = ["html"]
 
 [dependencies]
-litehtml-sys = { path = "../litehtml-sys", version = "0.2.0", default-features = false }
+litehtml-sys = { path = "../litehtml-sys", version = "0.2.6", default-features = false }
 log = "0.4"
-tiny-skia = { version = "0.11", optional = true }
-cosmic-text = { version = "0.14", optional = true }
+tiny-skia = { version = "0.12", optional = true }
+cosmic-text = { version = "0.19", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "gif"] }
+swash = { version = "0.2", optional = true }
+unicode-script = { version = "0.5", optional = true }
 encoding_rs = { version = "0.8", optional = true }
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
-minifb = "0.28"
+minifb = "0.29"
 ureq = "3"
 url = "2"
+
+[[test]]
+name = "hostile"
+harness = false
+required-features = ["pixbuf", "html"]
 
 [[example]]
 name = "render"

@@ -28,4 +28,17 @@ mod tests {
             assert_eq!(lh_document_height(std::ptr::null()), 0.0);
         }
     }
+
+    #[test]
+    fn test_null_element() {
+        use std::ptr::null_mut;
+        unsafe {
+            assert!(lh_element_ref(null_mut()).is_null());
+            lh_element_unref(null_mut());
+            assert_eq!(
+                lh_element_walk_text(null_mut(), null_mut(), None, null_mut()),
+                0
+            );
+        }
+    }
 }

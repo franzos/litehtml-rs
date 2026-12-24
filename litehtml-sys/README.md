@@ -9,8 +9,23 @@ This crate provides auto-generated bindings via `bindgen` through a C wrapper (l
 ## Features
 
 - **`vendored`** (default) — compile litehtml from bundled source
-- Disable to link against a system-installed litehtml (set `LITEHTML_DIR` or ensure headers/lib are on the search path)
+- Disable to link against a system-installed litehtml (set `LITEHTML_DIR` or ensure headers/lib are on the search path); a system litehtml doesn't have the engine patches
+- **`buildtime-bindgen`** — generate the bindings at build time instead of using the committed ones
 
 ## Requirements
 
-C++17 compiler and `clang` (for bindgen).
+C++17 compiler. `clang` only for `buildtime-bindgen`.
+
+## Engine patches
+
+`build.rs` applies `patches/*.patch` in file name order to a copy of `vendor/litehtml`. Each patch builds on the ones before it. To add one:
+
+```sh
+cd vendor/litehtml
+git apply --index ../../patches/*.patch
+# edit the files
+git diff > ../../patches/NNNN-topic.patch
+git reset --hard
+```
+
+Text before the first `---` line is a free-form header.

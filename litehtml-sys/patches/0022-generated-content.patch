@@ -1,0 +1,140 @@
+attr(), counters() and content strings repeat text for every element, and each
+word becomes an element. Generated content takes its size from the units var()
+uses, and ends when they are used up.
+Not on upstream master.
+
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 4e75762..de9fd1e 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -82,6 +82,8 @@ namespace litehtml
+ 		size_t&							table_cells() { return m_table_cells; }
+ 		// What is left for data that styles multiply per element, in units of about 50 bytes.
+ 		int&							style_units() { return m_style_units; }
++		// Moves units to the element's count. False if there weren't enough, then it took the rest.
++		bool							spend_style_units(size_t cost, int& units);
+ 		uint_ptr						get_font(const font_description& descr, font_metrics* fm);
+ 		pixel_t							render(pixel_t max_width, render_type rt = render_all);
+ 		bool							spend_render_budget(int cost = 1);
+@@ -143,6 +145,14 @@ namespace litehtml
+ 		return m_root_render;
+ 	}
+ 
++	inline bool document::spend_style_units(size_t cost, int& units)
++	{
++		const int spent = (int)std::min(cost, (size_t)m_style_units);
++		m_style_units -= spent;
++		units += spent;
++		return (size_t)spent == cost;
++	}
++
+ 	// Returns false once the budget of the running render() is used up.
+ 	inline bool document::spend_render_budget(int cost)
+ 	{
+diff --git a/include/litehtml/el_before_after.h b/include/litehtml/el_before_after.h
+index eed5f3d..5e40ade 100644
+--- a/include/litehtml/el_before_after.h
++++ b/include/litehtml/el_before_after.h
+@@ -7,11 +7,14 @@ namespace litehtml
+ {
+ 	class el_before_after_base : public html_tag
+ 	{
++		int m_content_units = 0; // taken from document::style_units()
+ 	public:
+ 		el_before_after_base(const std::shared_ptr<document>& doc, bool before);
++		~el_before_after_base() override;
+ 
+ 		void add_style(const style& style) override;
+ 	private:
++		bool	add_content(const element::ptr& el, size_t text_size);
+ 		void	add_text(const string& txt);
+ 		void	add_function(const string& fnc, const string& params);
+ 		static string convert_escape(const char* txt);
+diff --git a/src/el_before_after.cpp b/src/el_before_after.cpp
+index a3f754c..0f18b73 100644
+--- a/src/el_before_after.cpp
++++ b/src/el_before_after.cpp
+@@ -10,12 +10,19 @@ litehtml::el_before_after_base::el_before_after_base(const std::shared_ptr<docum
+ 	m_tag = before ? __tag_before_ : __tag_after_;
+ }
+ 
++litehtml::el_before_after_base::~el_before_after_base()
++{
++	return_style_units(m_content_units);
++}
++
+ void litehtml::el_before_after_base::add_style(const style& style)
+ {
+ 	html_tag::add_style(style);
+ 
+ 	auto children = m_children;
+ 	m_children.clear();
++	const int old_units = m_content_units;
++	return_style_units(m_content_units);
+ 
+ 	const auto& content_property = style.get_property(_content_);
+ 	if(content_property.is<string>() && !content_property.get<string>().empty())
+@@ -26,7 +33,7 @@ void litehtml::el_before_after_base::add_style(const style& style)
+ 		{
+ 			string fnc;
+ 			string::size_type i = 0;
+-			while(i < str.length() && i != string::npos)
++			while(i < str.length() && i != string::npos && get_document()->style_units() > 0)
+ 			{
+ 				if(str.at(i) == '"' || str.at(i) == '\'')
+ 				{
+@@ -75,9 +82,20 @@ void litehtml::el_before_after_base::add_style(const style& style)
+ 	if(m_children.empty())
+ 	{
+ 		m_children = children;
++		get_document()->spend_style_units(old_units, m_content_units);
+ 	}
+ }
+ 
++// An element with its render item takes about 2 KB. Characters cost time, a million takes seconds.
++static const size_t content_element_units = 40;
++static const size_t content_character_units = 25;
++
++bool litehtml::el_before_after_base::add_content(const element::ptr& el, size_t text_size)
++{
++	return get_document()->spend_style_units(content_element_units + text_size * content_character_units, m_content_units) &&
++		   appendChild(el);
++}
++
+ void litehtml::el_before_after_base::add_text( const string& txt )
+ {
+ 	string word;
+@@ -112,12 +130,12 @@ void litehtml::el_before_after_base::add_text( const string& txt )
+ 				if(!word.empty())
+ 				{
+ 					element::ptr el = std::make_shared<el_text>(word.c_str(), get_document());
+-					appendChild(el);
++					if(!add_content(el, word.size())) return;
+ 					word.clear();
+ 				}
+ 				word += chr;
+ 				element::ptr el = std::make_shared<el_space>(word.c_str(), get_document());
+-				appendChild(el);
++				if(!add_content(el, word.size())) return;
+ 				word.clear();
+ 			} else
+ 			{
+@@ -133,7 +151,7 @@ void litehtml::el_before_after_base::add_text( const string& txt )
+ 	if(!word.empty())
+ 	{
+ 		element::ptr el = std::make_shared<el_text>(word.c_str(), get_document());
+-		appendChild(el);
++		add_content(el, word.size());
+ 		word.clear();
+ 	}
+ }
+@@ -198,8 +216,7 @@ void litehtml::el_before_after_base::add_function( const string& fnc, const stri
+ 				el->set_attr("src", p_url.c_str());
+ 				el->set_attr("style", "display:inline-block");
+ 				el->set_tagName("img");
+-				appendChild(el);
+-				el->parse_attributes();
++				if(add_content(el, p_url.size())) el->parse_attributes();
+ 			}
+ 		}
+ 		break;

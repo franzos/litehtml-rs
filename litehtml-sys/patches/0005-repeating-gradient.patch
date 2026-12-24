@@ -1,0 +1,53 @@
+A repeating gradient whose first and last stops coincide, or are too close or in
+the wrong order, adds color points forever. It is painted in its last color.
+Upstream master checks for a positive period, but doesn't limit the points.
+
+diff --git a/src/background.cpp b/src/background.cpp
+index 27dacb3..428f745 100644
+--- a/src/background.cpp
++++ b/src/background.cpp
+@@ -709,8 +709,21 @@ void litehtml::background::draw_layer(uint_ptr hdc, int idx, const background_la
+ 	}
+ }
+ 
++static const float max_repeated_points = 10000;
++
+ static void repeat_color_points(std::vector<litehtml::background_layer::color_point>& color_points)
+ {
++	const float first = color_points.front().offset;
++	const float last = color_points.back().offset;
++	const float period = last - first;
++	const float covered = std::max(first, 1.0f) - std::min(last, 0.0f);
++	if(!std::isfinite(period) || period <= 0 || !(covered / period * (float) color_points.size() <= max_repeated_points))
++	{
++		const auto color = color_points.back().color;
++		color_points = {{0.0f, color}, {1.0f, color}};
++		return;
++	}
++
+ 	auto old_points = color_points;
+ 	if(color_points.back().offset < 1)
+ 	{
+@@ -731,16 +744,18 @@ static void repeat_color_points(std::vector<litehtml::background_layer::color_po
+ 	{
+ 		float gd_size = color_points.front().offset;
+ 		auto iter = old_points.rbegin();
+-		while (color_points.front().offset > 0)
++		std::vector<litehtml::background_layer::color_point> before;
++		do
+ 		{
+-			color_points.emplace(color_points.begin(), gd_size - (old_points.back().offset - iter->offset), iter->color);
++			before.emplace_back(gd_size - (old_points.back().offset - iter->offset), iter->color);
+ 			std::advance(iter, 1);
+ 			if (iter == old_points.rend())
+ 			{
+ 				iter = old_points.rbegin();
+-				gd_size = color_points.front().offset;
++				gd_size = before.back().offset;
+ 			}
+-		}
++		} while (before.back().offset > 0);
++		color_points.insert(color_points.begin(), before.rbegin(), before.rend());
+ 	}
+ }
+ 

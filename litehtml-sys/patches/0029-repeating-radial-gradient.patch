@@ -1,0 +1,82 @@
+A repeating radial gradient stopped at its radius and painted the rest in its last color.
+Upstream master has the bug.
+
+diff --git a/include/litehtml/background.h b/include/litehtml/background.h
+index 51db39d0..a6f499f0 100644
+--- a/include/litehtml/background.h
++++ b/include/litehtml/background.h
+@@ -62,7 +62,7 @@ namespace litehtml
+ 			hue_interpolation_t  hue_interpolation = hue_interpolation_none;
+ 
+ 			void color_points_transparent_fix();
+-			bool prepare_color_points(float len, string_id grad_type, const vector<gradient::color_stop>& colors);
++			bool prepare_color_points(float len, string_id grad_type, const vector<gradient::color_stop>& colors, float end = 1);
+ 		};
+ 
+ 		class linear_gradient : public gradient_base
+diff --git a/src/background.cpp b/src/background.cpp
+index 4717d5fb..edcbf2d4 100644
+--- a/src/background.cpp
++++ b/src/background.cpp
+@@ -553,7 +553,13 @@ std::unique_ptr<litehtml::background_layer::radial_gradient> litehtml::backgroun
+ 		ret->radius.y = ret->radius.x;
+ 	}
+ 
+-	if(ret->prepare_color_points(ret->radius.x, m_image[idx].m_gradient.m_type, m_image[idx].m_gradient.m_colors))
++	// Offset of the farthest corner
++	const auto& box = layer.origin_box;
++	const float dx = std::max(std::abs(ret->position.x - (float) box.left()), std::abs(ret->position.x - (float) box.right()));
++	const float dy = std::max(std::abs(ret->position.y - (float) box.top()), std::abs(ret->position.y - (float) box.bottom()));
++	const float end = std::max(1.0f, std::hypot(dx / ret->radius.x, dy / ret->radius.y));
++
++	if(ret->prepare_color_points(ret->radius.x, m_image[idx].m_gradient.m_type, m_image[idx].m_gradient.m_colors, end))
+ 	{
+ 		return ret;
+ 	}
+@@ -714,12 +720,12 @@ void litehtml::background::draw_layer(uint_ptr hdc, int idx, const background_la
+ 
+ static const float max_repeated_points = 10000;
+ 
+-static void repeat_color_points(std::vector<litehtml::background_layer::color_point>& color_points)
++static void repeat_color_points(std::vector<litehtml::background_layer::color_point>& color_points, float end)
+ {
+ 	const float first = color_points.front().offset;
+ 	const float last = color_points.back().offset;
+ 	const float period = last - first;
+-	const float covered = std::max(first, 1.0f) - std::min(last, 0.0f);
++	const float covered = std::max(first, end) - std::min(last, 0.0f);
+ 	if(!std::isfinite(period) || period <= 0 || !(covered / period * (float) color_points.size() <= max_repeated_points))
+ 	{
+ 		const auto color = color_points.back().color;
+@@ -728,11 +734,11 @@ static void repeat_color_points(std::vector<litehtml::background_layer::color_po
+ 	}
+ 
+ 	auto old_points = color_points;
+-	if(color_points.back().offset < 1)
++	if(color_points.back().offset < end)
+ 	{
+ 		float gd_size = color_points.back().offset - old_points.front().offset;
+ 		auto iter = old_points.begin();
+-		while (color_points.back().offset < 1)
++		while (color_points.back().offset < end)
+ 		{
+ 			color_points.emplace_back(iter->offset + gd_size, iter->color);
+ 			std::advance(iter, 1);
+@@ -811,7 +817,7 @@ float normalize_length(css_length length, float line_len)
+ 	return length.val();
+ }
+ 
+-bool litehtml::background_layer::gradient_base::prepare_color_points(float line_len, string_id g_type, const std::vector<gradient::color_stop> &colors)
++bool litehtml::background_layer::gradient_base::prepare_color_points(float line_len, string_id g_type, const std::vector<gradient::color_stop> &colors, float end)
+ {
+ 	bool repeating;
+ 	if(g_type == _linear_gradient_ || g_type == _radial_gradient_ || g_type == _conic_gradient_)
+@@ -914,7 +920,7 @@ bool litehtml::background_layer::gradient_base::prepare_color_points(float line_
+ 
+ 	if(repeating)
+ 	{
+-		repeat_color_points(color_points);
++		repeat_color_points(color_points, end);
+ 	}
+ 
+ 	return true;

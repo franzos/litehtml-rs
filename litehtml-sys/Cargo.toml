@@ -1,7 +1,8 @@
 [package]
 name = "litehtml-sys"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
+rust-version = "1.85"
 license = "MIT AND BSD-3-Clause AND Apache-2.0"
 authors = ["Franz Geffke <mail@gofranz.com>"]
 description = "Raw FFI bindings for litehtml (C++ HTML/CSS rendering engine)"
@@ -10,6 +11,7 @@ keywords = ["litehtml", "html", "css", "ffi", "rendering"]
 categories = ["external-ffi-bindings", "rendering"]
 readme = "README.md"
 exclude = ["tests/"]
+links = "litehtml"
 
 [features]
 default = ["vendored"]
@@ -17,7 +19,8 @@ vendored = []
 buildtime-bindgen = ["bindgen"]
 
 [build-dependencies]
-cc = "1"
-bindgen = { version = "0.71", optional = true }
+cc = { version = "1", features = ["parallel"] }
+bindgen = { version = "0.73", optional = true }
+diffy = "0.5.2"
 
 [dependencies]

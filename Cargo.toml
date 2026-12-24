@@ -1,3 +1,6 @@
 [workspace]
 members = ["litehtml-sys", "litehtml"]
 resolver = "2"
+
+[profile.dev.package.litehtml-sys]
+opt-level = 2

@@ -1,0 +1,215 @@
+Each custom property can double the one before it, so a few hundred bytes expand
+to gigabytes. Drops declarations that expand to more than 65536 tokens, need more
+than 1000 substitutions or nest deeper than 100 levels. 64 bytes of text count as
+another token. The document has 25 million units, 2 per token, for expansions;
+0022 and 0023 take generated content, matched rules and inherited text from them
+too. Overwritten expansions and removed elements return theirs.
+Not on upstream master.
+
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index ba7178f..dd9696d 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -71,6 +71,7 @@ namespace litehtml
+ 		string								m_text;
+ 		document_mode						m_mode = no_quirks_mode;
+ 		size_t								m_table_cells = 0;
++		int									m_style_units = 25000000;
+ 	public:
+ 		document(document_container* objContainer);
+ 		virtual ~document();
+@@ -78,6 +79,8 @@ namespace litehtml
+ 		document_container*				container()	{ return m_container; }
+ 		document_mode					mode() const { return m_mode; }
+ 		size_t&							table_cells() { return m_table_cells; }
++		// What is left for data that styles multiply per element, in units of about 50 bytes.
++		int&							style_units() { return m_style_units; }
+ 		uint_ptr						get_font(const font_description& descr, font_metrics* fm);
+ 		pixel_t							render(pixel_t max_width, render_type rt = render_all);
+ 		void							draw(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip);
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index a70980f..32738b5 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -28,13 +28,16 @@ namespace litehtml
+ 		style					m_style;
+ 		string_map				m_attrs;
+ 		vector<string_id>		m_pseudo_classes;
++		int						m_var_units = 0; // taken from document::style_units()
+ 
+ 		void			select_all(const css_selector& selector, elements_list& res) override;
++		void			return_style_units(int& units);
+ 
+ 	public:
+ 		explicit html_tag(const shared_ptr<document>& doc);
+ 		// constructor for anonymous wrapper boxes
+ 		explicit html_tag(const element::ptr& parent, const string& style = "display: block");
++		~html_tag() override;
+ 
+ 		bool				appendChild(const element::ptr& el) override;
+ 		bool				removeChild(const element::ptr& el) override;
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index e68a05b..f4be211 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -31,6 +31,7 @@ namespace litehtml
+ 	{
+ 		bool m_important = false;
+ 		bool m_has_var   = false; // css_token_vector, parsing is delayed because of var()
++		int  m_var_units = 0;     // size of the var() expansion it holds
+ 
+ 		property_value() {}
+ 		template<class T> property_value(const T& val, bool important, bool has_var = false)
+@@ -64,7 +65,7 @@ namespace litehtml
+ 			m_properties.clear();
+ 		}
+ 
+-		void subst_vars(const html_tag* el);
++		int subst_vars(const html_tag* el, int max_units);
+ 
+ 	private:
+ 		void inherit_property(string_id name, bool important);
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 72c007c..583f01f 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -34,6 +34,11 @@ litehtml::html_tag::html_tag(const element::ptr& parent, const string& style) :
+ 	compute_styles();
+ }
+ 
++litehtml::html_tag::~html_tag()
++{
++	return_style_units(m_var_units);
++}
++
+ bool litehtml::html_tag::appendChild(const element::ptr &el)
+ {
+ 	if(el)
+@@ -340,6 +345,13 @@ bool html_tag::get_custom_property(string_id name, css_token_vector& result) con
+ 	return false;
+ }
+ 
++void litehtml::html_tag::return_style_units(int& units)
++{
++	if(units == 0) return;
++	if(auto doc = get_document()) doc->style_units() += units;
++	units = 0;
++}
++
+ void litehtml::html_tag::compute_styles(bool recursive)
+ {
+ 	const char* style = get_attr("style");
+@@ -350,7 +362,9 @@ void litehtml::html_tag::compute_styles(bool recursive)
+ 		m_style.add(style, "", doc->container());
+ 	}
+ 
+-	m_style.subst_vars(this);
++	return_style_units(m_var_units);
++	m_var_units = m_style.subst_vars(this, doc->style_units());
++	doc->style_units() -= m_var_units;
+ 
+ 	m_css.compute(this, doc);
+ 
+@@ -1624,6 +1638,7 @@ void litehtml::html_tag::refresh_styles()
+ 	}
+ 
+ 	m_style.clear();
++	return_style_units(m_var_units);
+ 
+ 	for (auto& usel : m_used_styles)
+ 	{
+diff --git a/src/style.cpp b/src/style.cpp
+index f93745f..eb0c1c6 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -113,6 +113,25 @@ std::map<string_id, vector<string_id>> shorthands =
+ 	{ _text_emphasis_, {_text_emphasis_style_, _text_emphasis_color_}},
+ };
+ 
++static const int max_declaration_units = 131072;
++static const int max_value_nesting = 100;
++
++// Size in units of document::style_units(). Returns max_declaration_units + 1 if the tokens are too many
++// or nested too deeply.
++static int count_units(const css_token_vector& tokens, int nesting = 0)
++{
++	if (nesting > max_value_nesting || tokens.size() > max_declaration_units) return max_declaration_units + 1;
++
++	size_t count = tokens.size() * 2;
++	for (const auto& tok : tokens)
++	{
++		count += (tok.str.size() + tok.repr.size()) / 32;
++		if (tok.is_component_value()) count += count_units(tok.value, nesting + 1);
++		if (count > max_declaration_units) return max_declaration_units + 1;
++	}
++	return (int)count;
++}
++
+ void style::add(const string& txt, const string& baseurl, document_container* container)
+ {
+ 	auto tokens = normalize(txt, f_componentize);
+@@ -1609,6 +1628,8 @@ bool check_var_syntax(const css_token_vector& args)
+ 	return true;
+ }
+ 
++static const int max_var_substitutions = 1000;
++
+ // https://drafts.csswg.org/css-variables/#using-variables
+ // var( <custom-property-name> , <declaration-value>? )
+ // returns true if one var() was substituted
+@@ -1648,26 +1669,51 @@ bool subst_var(css_token_vector& tokens, const html_tag* el, std::set<string_id>
+ 	return false;
+ }
+ 
+-void subst_vars_(string_id name, css_token_vector& tokens, const html_tag* el)
++// returns the size of the expansion, max_declaration_units + 1 if it is too large
++int subst_vars_(string_id name, css_token_vector& tokens, const html_tag* el)
+ {
+ 	std::set<string_id> used_vars = {name};
++	int substitutions = 0;
++	int count;
++	do
++	{
++		count = count_units(tokens);
++		if (substitutions++ > max_var_substitutions || count > max_declaration_units) return max_declaration_units + 1;
++	}
+ 	while (subst_var(tokens, el, used_vars));
++	return count;
+ }
+ 
+-void style::subst_vars(const html_tag* el)
++// returns the size of all expansions the style holds, at most max_units
++int style::subst_vars(const html_tag* el, int max_units)
+ {
++	int held = 0;
++	for (const auto& prop : m_properties)
++	{
++		if (!prop.second.m_has_var) held += prop.second.m_var_units;
++	}
+ 	for (auto& prop : m_properties)
+ 	{
+ 		if (prop.second.m_has_var)
+ 		{
+ 			auto& value = prop.second.get<css_token_vector>();
+-			subst_vars_(prop.first, value, el);
++			int left = max_units - held;
++			// A declaration that doesn't fit uses up the rest, so the ones after it aren't even expanded.
++			int count = left > 0 ? subst_vars_(prop.first, value, el) : max_declaration_units + 1;
++			held += std::min(count, left);
++			if (count > max_declaration_units || count > left)
++			{
++				prop.second = property_value();
++				continue;
++			}
+ 			// re-adding the same property
+ 			// if it is a custom property it will be re-added as a css_token_vector
+ 			// if it is a standard css property it will be parsed and properly added as typed property
+ 			add_property(prop.first, value, "", prop.second.m_important, el->get_document()->container());
++			prop.second.m_var_units = count;
+ 		}
+ 	}
++	return held;
+ }
+ 
+ } // namespace litehtml
+\ No newline at end of file
