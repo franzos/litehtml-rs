@@ -1,0 +1,197 @@
+Every `<li>` counted from the first item of its list, and every table part without a table
+searched all its siblings, both in quadratic time. That search also crashed when a fragment
+was appended to a page with certain tables.
+Upstream master still counts the items, and has rewritten the table part.
+
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index ddbe77e..e9600b2 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -6,6 +6,8 @@
+ #include "master_css.h"
+ #include "encodings.h"
+ #include "font_description.h"
++#include <map>
++#include <unordered_map>
+ #include <vector>
+ 
+ typedef struct GumboInternalOutput GumboOutput;
+@@ -131,8 +133,11 @@ namespace litehtml
+ 		void create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root, int depth);
+ 		bool update_media_lists(const media_features& features);
+ 		void fix_tables_layout();
++		// Where the children of a render item are in its list.
++		using child_positions = std::unordered_map<render_item*, std::list<std::shared_ptr<render_item>>::iterator>;
++		using positions_map = std::map<std::shared_ptr<render_item>, child_positions>;
+ 		void fix_table_children(const std::shared_ptr<render_item>& el_ptr, style_display disp, const char* disp_str);
+-		void fix_table_parent(const std::shared_ptr<render_item> & el_ptr, style_display disp, const char* disp_str);
++		void fix_table_parent(const std::shared_ptr<render_item> & el_ptr, style_display disp, const char* disp_str, positions_map& positions);
+ 	};
+ 
+ 	inline std::shared_ptr<element> document::root()
+diff --git a/include/litehtml/element.h b/include/litehtml/element.h
+index 4007a04..a347e3f 100644
+--- a/include/litehtml/element.h
++++ b/include/litehtml/element.h
+@@ -159,6 +159,7 @@ namespace litehtml
+ 		void						dump(litehtml::dumper& cout);
+ 
+ 		std::tuple<element::ptr, element::ptr, element::ptr> split_inlines();
++		void						number_list_items();
+ 		virtual std::shared_ptr<render_item> create_render_item(const std::shared_ptr<render_item>& parent_ri);
+ 		bool requires_styles_update();
+ 		void add_render(const std::shared_ptr<render_item>& ri);
+diff --git a/src/document.cpp b/src/document.cpp
+index 764f9ab..bf5af8e 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -915,8 +915,11 @@ void document::add_media_list(media_query_list_list::ptr list)
+ 
+ void document::fix_tables_layout()
+ {
++	positions_map positions;
+ 	for (const auto& el_ptr : m_tabular_elements)
+ 	{
++		// fix_table_children() changes the list.
++		positions.erase(el_ptr);
+ 		switch (el_ptr->src_el()->css().get_display())
+ 		{
+ 		case display_inline_table:
+@@ -931,17 +934,17 @@ void document::fix_tables_layout()
+ 				if (parent)
+ 				{
+ 					if (parent->src_el()->css().get_display() != display_inline_table)
+-						fix_table_parent(el_ptr, display_table, "table");
++						fix_table_parent(el_ptr, display_table, "table", positions);
+ 				}
+ 				fix_table_children(el_ptr, display_table_row, "table-row");
+ 			}
+ 			break;
+ 		case display_table_row:
+-			fix_table_parent(el_ptr, display_table_row_group, "table-row-group");
++			fix_table_parent(el_ptr, display_table_row_group, "table-row-group", positions);
+ 			fix_table_children(el_ptr, display_table_cell, "table-cell");
+ 			break;
+ 		case display_table_cell:
+-			fix_table_parent(el_ptr, display_table_row, "table-row");
++			fix_table_parent(el_ptr, display_table_row, "table-row", positions);
+ 			break;
+ 		// TODO: make table layout fix for table-caption, table-column etc. elements
+ 		case display_table_caption:
+@@ -1023,24 +1026,26 @@ void document::fix_table_children(const std::shared_ptr<render_item>& el_ptr, st
+ 	}
+ }
+ 
+-void document::fix_table_parent(const std::shared_ptr<render_item>& el_ptr, style_display disp, const char* disp_str)
++void document::fix_table_parent(const std::shared_ptr<render_item>& el_ptr, style_display disp, const char* disp_str, positions_map& positions)
+ {
+ 	auto parent = el_ptr->parent();
++	// init() replaces items, so those from before an append can have lost their parent.
++	if (!parent) return;
+ 
+ 	if (parent->src_el()->css().get_display() != disp)
+ 	{
+-		auto this_element = std::find_if(parent->children().begin(), parent->children().end(),
+-			[&](const std::shared_ptr<render_item>& el)
++		auto& siblings = positions[parent];
++		if (siblings.empty())
++		{
++			for (auto it = parent->children().begin(); it != parent->children().end(); it++)
+ 			{
+-				if (el == el_ptr)
+-				{
+-					return true;
+-				}
+-				return false;
++				siblings[it->get()] = it;
+ 			}
+-		);
+-		if (this_element != parent->children().end())
++		}
++		auto found = siblings.find(el_ptr.get());
++		if (found != siblings.end())
+ 		{
++			auto this_element = found->second;
+ 			style_display el_disp = el_ptr->src_el()->css().get_display();
+ 			auto first = this_element;
+ 			auto last = this_element;
+@@ -1098,7 +1103,7 @@ void document::fix_table_parent(const std::shared_ptr<render_item>& el_ptr, styl
+ 				}
+ 			);
+ 			first = parent->children().erase(first, std::next(last));
+-			parent->children().insert(first, annon_ri);
++			siblings[annon_ri.get()] = parent->children().insert(first, annon_ri);
+ 			add_tabular(annon_ri);
+ 			annon_ri->parent(parent);
+ 		}
+@@ -1185,6 +1190,7 @@ void document::append_children_from_string(element& parent, const char* str, boo
+ 			}
+ 		}
+ 	}
++	parent.number_list_items();
+ 	// Now the m_tabular_elements is filled with tabular elements.
+ 	// We have to check the tabular elements for missing table elements
+ 	// and create the anonymous boxes in visual table layout
+diff --git a/src/element.cpp b/src/element.cpp
+index 1a3d6b3..8c2b140 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -128,6 +128,21 @@ void element::dump(dumper& cout)
+ 	cout.end_node();
+ }
+ 
++void element::number_list_items()
++{
++	// unsigned, because `start` can be the largest int
++	unsigned val = atoi(get_attr("start", "1"));
++	for(const auto& child : m_children)
++	{
++		if(child->css().get_display() != display_list_item) continue;
++		if(child->css().get_list_style_type() >= list_style_type_armenian)
++		{
++			child->set_attr("list_index", std::to_string((int)val).c_str());
++		}
++		val++;
++	}
++}
++
+ std::shared_ptr<render_item> element::create_render_item(const std::shared_ptr<render_item>& parent_ri)
+ {
+ 	std::shared_ptr<render_item> ret;
+@@ -176,6 +191,7 @@ std::shared_ptr<render_item> element::create_render_item(const std::shared_ptr<r
+ 		}
+ 
+ 		ret->parent(parent_ri);
++		number_list_items();
+ 		for(const auto& el : m_children)
+ 		{
+ 			auto ri = el->create_render_item(ret);
+diff --git a/src/render_block.cpp b/src/render_block.cpp
+index 5d13213..77a18b9 100644
+--- a/src/render_block.cpp
++++ b/src/render_block.cpp
+@@ -53,24 +53,6 @@ std::shared_ptr<litehtml::render_item> litehtml::render_item_block::init()
+ {
+     std::shared_ptr<render_item> ret;
+ 
+-    // Initialize indexes for list items
+-    if(src_el()->css().get_display() == display_list_item && src_el()->css().get_list_style_type() >= list_style_type_armenian)
+-    {
+-        if (auto p = src_el()->parent())
+-        {
+-            int val = atoi(p->get_attr("start", "1"));
+-			for(const auto &child : p->children())
+-            {
+-                if (child == src_el())
+-                {
+-                    src_el()->set_attr("list_index", std::to_string(val).c_str());
+-                    break;
+-                }
+-                else if (child->css().get_display() == display_list_item)
+-                    val++;
+-            }
+-        }
+-    }
+     // Split inline blocks with box blocks inside
+     auto iter = m_children.begin();
+     while (iter != m_children.end())

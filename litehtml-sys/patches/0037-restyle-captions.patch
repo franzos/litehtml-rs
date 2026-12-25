@@ -1,0 +1,68 @@
+- Without units for matching, `content` was still read to its end, and every `counter()` copied
+  the list of siblings first.
+- `*::before` and `*::after` rules were gone after the first restyle, by hover or media queries.
+- A top caption exactly as high as the table's top border overlapped the rows. One that got
+  the height 0 later still moved the clip of tables with `overflow: hidden`.
+
+diff --git a/src/el_before_after.cpp b/src/el_before_after.cpp
+index de90e12..86842b1 100644
+--- a/src/el_before_after.cpp
++++ b/src/el_before_after.cpp
+@@ -33,7 +33,7 @@
+ 		{
+ 			string fnc;
+ 			string::size_type i = 0;
+-			while(i < str.length() && i != string::npos && get_document()->style_units() > 0)
++			while(i < str.length() && i != string::npos && get_document()->style_units() > 0 && select_budget::units > 0)
+ 			{
+ 				if(str.at(i) == '"' || str.at(i) == '\'')
+ 				{
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 5e6b4d5..ffa0302 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -1722,6 +1722,9 @@
+ 			if(el)
+ 			{
+ 				el->add_style(st);
++			} else if(is_one_of(m_tag, __tag_before_, __tag_after_))
++			{
++				add_style(st);
+ 			}
+ 		} else if(apply & select_match_with_before)
+ 		{
+@@ -1729,6 +1732,9 @@
+ 			if(el)
+ 			{
+ 				el->add_style(st);
++			} else if(is_one_of(m_tag, __tag_before_, __tag_after_))
++			{
++				add_style(st);
+ 			}
+ 		} else
+ 		{
+diff --git a/src/render_table.cpp b/src/render_table.cpp
+index 7378338..3822cf9 100644
+--- a/src/render_table.cpp
++++ b/src/render_table.cpp
+@@ -349,14 +349,14 @@
+ 		}
+     }
+ 
+-    if (top_captions != 0)
+-    {
+-        // Add border height to get the top of cells
+-        top_captions += border_top();
++    // Add border height to get the top of cells
++    top_captions += border_top();
+ 
+-        // Save caption height for draw_background
+-		m_grid->top_captions_height(top_captions);
++    // Save caption height for draw_background
++	m_grid->top_captions_height(top_captions);
+ 
++    if (top_captions != 0)
++    {
+         // Move table cells to the bottom side
+         for (int row = 0; row < m_grid->rows_count(); row++)
+         {

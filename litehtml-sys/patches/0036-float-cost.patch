@@ -1,0 +1,202 @@
+Every float, and every line and block next to floats, went through all floats before it, and
+through each row of them. 20,000 floats took a minute.
+Passes over the floats now count as layout steps. Upstream master has the same loops.
+
+diff --git a/include/litehtml/formatting_context.h b/include/litehtml/formatting_context.h
+index 62bcc2a..5d9b3bb 100644
+--- a/include/litehtml/formatting_context.h
++++ b/include/litehtml/formatting_context.h
+@@ -17,6 +17,7 @@ namespace litehtml
+ 			pixel_t top		 = 0;	  // element top position
+ 			pixel_t left	 = 0;	  // element left position
+ 			pixel_t width	 = 0;	  // maximum width available for element
++			bool	over_budget = false; // the search was given up
+ 		};
+ 
+ 		struct el_position
+@@ -34,6 +35,8 @@ namespace litehtml
+ 		pixel_t m_current_top;
+ 		pixel_t m_current_left;
+ 
++		static bool spend_render_budget(const std::list<floated_box>& floats);
++
+ 	public:
+ 		formatting_context() : m_current_top(0), m_current_left(0)	{}
+ 
+diff --git a/src/formatting_context.cpp b/src/formatting_context.cpp
+index daf19f4..19b0fd9 100644
+--- a/src/formatting_context.cpp
++++ b/src/formatting_context.cpp
+@@ -3,6 +3,17 @@
+ #include "types.h"
+ #include <optional>
+ #include "formatting_context.h"
++#include "document.h"
++
++// Charges one pass over the floats. Returns false if another one takes too long.
++bool litehtml::formatting_context::spend_render_budget(const std::list<floated_box>& floats)
++{
++	static const int floats_per_step = 32;
++
++	if(floats.empty()) return true;
++	const int steps = (int) floats.size() / floats_per_step;
++	return floats.front().el->src_el()->get_document()->spend_render_budget(1 + steps) || steps == 0;
++}
+ 
+ void litehtml::formatting_context::add_float(const std::shared_ptr<render_item> &el, pixel_t min_width, int context)
+ {
+@@ -19,6 +30,7 @@ void litehtml::formatting_context::add_float(const std::shared_ptr<render_item>
+ 
+ 	if(fb.float_side == float_left)
+ 	{
++		spend_render_budget(m_floats_left);
+ 		if(m_floats_left.empty())
+ 		{
+ 			m_floats_left.push_back(fb);
+@@ -42,6 +54,7 @@ void litehtml::formatting_context::add_float(const std::shared_ptr<render_item>
+ 		m_cache_line_left.invalidate();
+ 	} else if(fb.float_side == float_right)
+ 	{
++		spend_render_budget(m_floats_right);
+ 		if(m_floats_right.empty())
+ 		{
+ 			m_floats_right.push_back(std::move(fb));
+@@ -179,6 +192,7 @@ litehtml::pixel_t litehtml::formatting_context::get_line_left(pixel_t y )
+ 		return m_cache_line_left.val - m_current_left;
+ 	}
+ 
++	spend_render_budget(m_floats_left);
+ 	pixel_t w = 0;
+ 	for(const auto& fb : m_floats_left)
+ 	{
+@@ -214,6 +228,7 @@ litehtml::pixel_t litehtml::formatting_context::get_line_right(pixel_t y, pixel_
+ 		}
+ 	}
+ 
++	spend_render_budget(m_floats_right);
+ 	pixel_t w = def_right;
+ 	m_cache_line_right.is_default = true;
+ 	for(const auto& fb : m_floats_right)
+@@ -237,6 +252,8 @@ litehtml::pixel_t litehtml::formatting_context::get_line_right(pixel_t y, pixel_
+ 
+ void litehtml::formatting_context::clear_floats(int context)
+ {
++	spend_render_budget(m_floats_left);
++	spend_render_budget(m_floats_right);
+ 	auto iter = m_floats_left.begin();
+ 	while(iter != m_floats_left.end())
+ 	{
+@@ -266,6 +283,10 @@ void litehtml::formatting_context::clear_floats(int context)
+ 
+ litehtml::pixel_t litehtml::formatting_context::get_cleared_top(const std::shared_ptr<render_item> &el, pixel_t line_top) const
+ {
++	if(el->src_el()->css().get_clear() == clear_none && el->src_el()->css().get_float() == float_none) return line_top;
++	// The element isn't drawn then, so its position doesn't matter.
++	if(!spend_render_budget(m_floats_left) || !spend_render_budget(m_floats_right)) return line_top;
++
+ 	switch(el->src_el()->css().get_clear())
+ 	{
+ 		case clear_left:
+@@ -321,7 +342,7 @@ litehtml::formatting_context::new_position litehtml::formatting_context::place_t
+ 	bool left_side	   = false; // true if floating block at the left side
+ 	bool right_side	   = false; // true if floating block at the right side
+ 
+-	while(true)
++	while(spend_render_budget(m_floats_left) && spend_render_budget(m_floats_right))
+ 	{
+ 		std::optional<position> max_left_pos;
+ 		bool					found	 = false;
+@@ -409,6 +430,7 @@ litehtml::formatting_context::new_position litehtml::formatting_context::place_t
+ 	// position not found
+ 	new_position pos;
+ 	pos.found = false;
++	pos.over_budget = true;
+ 	return pos;
+ }
+ 
+@@ -424,7 +446,7 @@ litehtml::formatting_context::new_position litehtml::formatting_context::place_t
+ 	bool left_side	   = false; // true if floating block at the left side
+ 	bool right_side	   = false; // true if floating block at the right side
+ 
+-	while(true)
++	while(spend_render_budget(m_floats_left) && spend_render_budget(m_floats_right))
+ 	{
+ 		std::optional<position> min_right_pos;
+ 		bool					found	  = false;
+@@ -512,6 +534,7 @@ litehtml::formatting_context::new_position litehtml::formatting_context::place_t
+ 	// position not found
+ 	new_position pos;
+ 	pos.found = false;
++	pos.over_budget = true;
+ 	return pos;
+ }
+ 
+diff --git a/src/render_block.cpp b/src/render_block.cpp
+index 77a18b9..6078dfc 100644
+--- a/src/render_block.cpp
++++ b/src/render_block.cpp
+@@ -19,6 +19,7 @@ litehtml::rendered_width litehtml::render_item_block::place_float(const std::sha
+ 	{
+ 		el->render(line_left, line_top, self_size.new_width(nv.natural_width), fmt_ctx);
+ 	}
++	if(el->over_budget()) return {};
+ 
+ 	formatting_context::new_position new_pos;
+ 	formatting_context::el_position	 el_pos;
+@@ -36,6 +37,11 @@ litehtml::rendered_width litehtml::render_item_block::place_float(const std::sha
+ 		el_pos.el_pos.x = self_size.render_width - el_pos.el_pos.width;
+ 		new_pos			= fmt_ctx->place_to_right(el_pos);
+ 	}
++	if(new_pos.over_budget)
++	{
++		el->over_budget(true);
++		return {};
++	}
+ 	nv.min_width = nv.natural_width;
+ 	if(new_pos.found)
+ 	{
+diff --git a/src/render_block_context.cpp b/src/render_block_context.cpp
+index 10d7247..4eccfa4 100644
+--- a/src/render_block_context.cpp
++++ b/src/render_block_context.cpp
+@@ -80,8 +80,9 @@ litehtml::rendered_width litehtml::render_item_block_context::_render_content(pi
+ 				}
+ 
+ 				// Check if we need to move block to the next line
+-				if(el->src_el()->is_replaced() || el->src_el()->is_block_formatting_context() ||
+-				   el->src_el()->css().get_display() == display_table)
++				if(!el->over_budget() &&
++				   (el->src_el()->is_replaced() || el->src_el()->is_block_formatting_context() ||
++					el->src_el()->css().get_display() == display_table))
+ 				{
+ 					formatting_context::el_position el_pos;
+ 					el_pos.el_pos			= el->pos();
+@@ -92,6 +93,11 @@ litehtml::rendered_width litehtml::render_item_block_context::_render_content(pi
+ 					el_pos.container_width	= self_size.render_width;
+ 					el_pos.el_margins		= el->get_margins();
+ 					auto new_pos			= fmt_ctx->place_to_left(el_pos);
++					if(new_pos.over_budget)
++					{
++						el->over_budget(true);
++						continue;
++					}
+ 					if(new_pos.found)
+ 					{
+ 						child_top	= new_pos.top;
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index a1a5d74..b984b47 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -216,6 +216,12 @@ litehtml::pixel_t litehtml::render_item_inline_context::new_box(const std::uniqu
+ 	el_pos.el_pos.x			= 0;
+ 	el_pos.el_pos.width	   += text_indent + first_line_margin;
+ 	auto new_pos			= fmt_ctx->place_to_left(el_pos);
++	if(new_pos.over_budget)
++	{
++		el->get_el()->over_budget(true);
++		new_pos.top	  = line_top;
++		new_pos.width = self_size.render_width;
++	}
+ 
+ 	m_line_boxes.emplace_back(std::make_unique<line_box>(new_pos.top, new_pos.left + first_line_margin + text_indent,
+ 														 new_pos.left + new_pos.width, css().line_height(),

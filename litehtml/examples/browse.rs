@@ -38,10 +38,6 @@ struct BrowseContainer {
     base_url: Url,
     agent: ureq::Agent,
     css_cache: RefCell<HashMap<String, String>>,
-    /// Maps raw image src → baseurl passed by litehtml, so fetch_images
-    /// can resolve relative URLs against the correct context (stylesheet
-    /// URL, not the page URL).
-    image_baseurls: RefCell<HashMap<String, String>>,
 }
 
 impl BrowseContainer {
@@ -56,7 +52,6 @@ impl BrowseContainer {
                 .build()
                 .new_agent(),
             css_cache: RefCell::new(HashMap::new()),
-            image_baseurls: RefCell::new(HashMap::new()),
         }
     }
 
@@ -78,13 +73,19 @@ impl BrowseContainer {
         self.base_url.join(href).ok()
     }
 
+    /// The key of an image in `inner`. The same path can be another image in another stylesheet.
+    fn image_url(&self, src: &str, baseurl: &str) -> String {
+        self.resolve_against(src, baseurl)
+            .map_or_else(|| src.to_string(), String::from)
+    }
+
     fn fetch_url(&self, url: &Url) -> Option<Vec<u8>> {
         let resp = self.agent.get(url.as_str()).call().ok()?;
         resp.into_body().read_to_vec().ok()
     }
 }
 
-// Delegate everything to inner, override import_css, set_base_url, load_image
+// Delegate everything to inner, override import_css, set_base_url and the image methods
 impl DocumentContainer for BrowseContainer {
     fn create_font(&mut self, descr: &FontDescription) -> (FontHandle, FontMetrics) {
         self.inner.create_font(descr)
@@ -109,19 +110,15 @@ impl DocumentContainer for BrowseContainer {
         self.inner.draw_list_marker(hdc, marker);
     }
     fn load_image(&mut self, src: &str, baseurl: &str, redraw_on_ready: bool) {
-        // Store the baseurl context so fetch_images can resolve correctly
-        if !baseurl.is_empty() {
-            self.image_baseurls
-                .borrow_mut()
-                .insert(src.to_string(), baseurl.to_string());
-        }
-        self.inner.load_image(src, baseurl, redraw_on_ready);
+        let url = self.image_url(src, baseurl);
+        self.inner.load_image(&url, "", redraw_on_ready);
     }
     fn get_image_size(&self, src: &str, baseurl: &str) -> Size {
-        self.inner.get_image_size(src, baseurl)
+        self.inner.get_image_size(&self.image_url(src, baseurl), "")
     }
-    fn draw_image(&mut self, hdc: DrawContext, layer: &BackgroundLayer, url: &str, base_url: &str) {
-        self.inner.draw_image(hdc, layer, url, base_url);
+    fn draw_image(&mut self, hdc: DrawContext, layer: &BackgroundLayer, src: &str, baseurl: &str) {
+        let url = self.image_url(src, baseurl);
+        self.inner.draw_image(hdc, layer, &url, "");
     }
     fn draw_solid_fill(&mut self, hdc: DrawContext, layer: &BackgroundLayer, color: Color) {
         self.inner.draw_solid_fill(hdc, layer, color);
@@ -209,19 +206,11 @@ fn fetch_images(container: &mut BrowseContainer) -> usize {
     let pending = container.inner.take_pending_images();
     let count = pending.len();
     for (src, _redraw) in &pending {
-        // Use the stored baseurl context for resolution (matches litebrowser behavior)
-        let baseurl = container
-            .image_baseurls
-            .borrow()
-            .get(src.as_str())
-            .cloned()
-            .unwrap_or_default();
-        let resolved = match container.resolve_against(src, &baseurl) {
-            Some(u) => u,
-            None => continue,
+        let Ok(url) = Url::parse(src) else {
+            continue;
         };
-        eprintln!("  IMG: {}", resolved);
-        if let Some(data) = container.fetch_url(&resolved) {
+        eprintln!("  IMG: {}", url);
+        if let Some(data) = container.fetch_url(&url) {
             container.inner.load_image_data(src, &data);
         }
     }

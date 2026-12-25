@@ -1,0 +1,59 @@
+Tables with `overflow: hidden` painted their rows past rounded corners.
+Upstream master clips them too, with another container interface.
+
+diff --git a/src/render_table.cpp b/src/render_table.cpp
+index 39f1fed..9de2f55 100644
+--- a/src/render_table.cpp
++++ b/src/render_table.cpp
+@@ -1,5 +1,6 @@
+ #include "render_table.h"
+ #include "document.h"
++#include "document_container.h"
+ #include "iterators.h"
+ 
+ 
+@@ -381,6 +382,7 @@ litehtml::rendered_width litehtml::render_item_table::_render(pixel_t x, pixel_t
+ 			bottom_captions += caption->height();
+ 		}
+ 	}
++	m_grid->bottom_captions_height(bottom_captions);
+ 
+ 	m_pos.move_to(x + content_offset_left(), y + content_offset_top());
+ 	m_pos.width = table_width;
+@@ -466,6 +468,25 @@ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t
+         }
+         caption->draw_children(hdc, pos.x, pos.y, clip, flag, zindex);
+     }
++
++    // border-radius doesn't apply to collapsed tables, and their outer borders overlap the cells.
++    const bool clip_rows = css().get_overflow() == overflow_hidden && css().get_border_collapse() == border_collapse_separate;
++    if (clip_rows)
++    {
++        position clip_box = pos;
++        clip_box.y += m_grid->top_captions_height();
++        clip_box.height -= m_grid->top_captions_height() + m_grid->bottom_captions_height();
++        clip_box += m_padding;
++        position border_box = clip_box;
++        border_box += m_borders;
++
++        border_radiuses radius = css().get_borders().radius.calc_percents(border_box.width, border_box.height);
++        radius -= m_borders;
++
++        // Cell backgrounds are drawn at whole pixels.
++        clip_box.round();
++        src_el()->get_document()->container()->set_clip(clip_box, radius);
++    }
+     for (int row = 0; row < m_grid->rows_count(); row++)
+     {
+         if (flag == draw_block)
+@@ -485,6 +506,10 @@ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t
+             }
+         }
+     }
++    if (clip_rows)
++    {
++        src_el()->get_document()->container()->del_clip();
++    }
+ }
+ 
+ litehtml::pixel_t litehtml::render_item_table::get_draw_vertical_offset()

@@ -43,7 +43,10 @@ const MAX_TOTAL_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 /// tiny-skia compares every stop for each pixel, so gradients with more are painted by `color_at`.
 const MAX_SHADER_STOPS: usize = 64;
 
-/// How many times backgrounds that aren't an opaque color can cover the pixmap, or 1 million
+/// tiny-skia paints pixmaps with a longer side in tiles.
+const MAX_TILE_SIDE: u32 = 8191;
+
+/// How many times backgrounds that aren't an opaque color can cover the document, or 1 million
 /// pixels if it's smaller, per `Document::draw`. Once it's reached, no more of them are painted.
 const MAX_BACKGROUND_COVERS: u64 = 16;
 
@@ -622,6 +625,124 @@ impl ScaledImage {
     }
 }
 
+/// Where the pixmap is in the document.
+#[derive(Clone, Copy)]
+struct View {
+    scale: f32,
+    /// The document's pixel in the top left corner, a whole number.
+    x: f32,
+    y: f32,
+    /// Size of the whole document in physical pixels.
+    full: (u32, u32),
+}
+
+impl View {
+    /// From logical document coordinates to the pixmap.
+    fn transform(self) -> Transform {
+        Transform::from_row(self.scale, 0.0, 0.0, self.scale, -self.x, -self.y)
+    }
+
+    /// The same from physical ones. Applied last, so that a part rounds like the whole document.
+    fn offset(self) -> Transform {
+        Transform::from_translate(-self.x, -self.y)
+    }
+
+    /// `pos` in the pixmap, or `None` if it's empty or not finite.
+    fn rect(self, pos: Position) -> Option<Rect> {
+        physical_rect(pos, self.scale)?
+            .transform(self.offset())
+            .filter(|rect| !rect.is_empty())
+    }
+
+    /// Whether tiny-skia paints the whole document in tiles.
+    fn is_tiled(self) -> bool {
+        self.full.0.max(self.full.1) > MAX_TILE_SIDE
+    }
+
+    /// Limits the work of a draw. The same for a part, or it could miss what the whole one shows.
+    fn max_background_pixels(self) -> u64 {
+        let pixels = u64::from(self.full.0) * u64::from(self.full.1);
+        MAX_BACKGROUND_COVERS * pixels.max(1_000_000)
+    }
+
+    /// Paint `rect`, in logical coordinates, with a solid color.
+    fn fill_rect(self, pixmap: &mut Pixmap, rect: Rect, paint: &Paint, mask: Option<&Mask>) {
+        if let Some(rect) = rect.transform(self.transform()) {
+            fill_rect(
+                pixmap,
+                rect,
+                paint,
+                self.scale != 1.0 || self.is_tiled(),
+                Transform::identity(),
+                mask,
+            );
+        }
+    }
+
+    /// Stroke `path`, in logical coordinates.
+    fn stroke_path(
+        self,
+        pixmap: &mut Pixmap,
+        path: &Path,
+        paint: &Paint,
+        stroke: &Stroke,
+        mask: Option<&Mask>,
+    ) {
+        let transform = self.transform();
+        let size = (pixmap.width(), pixmap.height());
+        // tiny-skia paints strokes of up to one pixel as hairlines.
+        if size == self.full || stroke.width * self.scale > 1.0 {
+            return pixmap.stroke_path(path, paint, stroke, transform, mask);
+        }
+        let bounds = path.bounds().transform(transform);
+        let bounds = bounds.and_then(|bounds| bounds.outset(2.0, 2.0));
+        let Some(area) = bounds.and_then(|bounds| visible_pixels(pixmap, bounds)) else {
+            return;
+        };
+        if area.x() > 0 && area.y() > 0 && size.0.min(size.1) > 2 {
+            return pixmap.stroke_path(path, paint, stroke, transform, mask);
+        }
+
+        // It moves hairlines left of or above a pixmap into its first pixels, and skips them if
+        // the pixmap has less than three. So paint with the pixels around `area`.
+        let room = |start: i32, origin: f32| (start as u32 + origin as u32).min(2);
+        let (left, top) = (room(area.x(), self.x), room(area.y(), self.y));
+        let (width, height) = (left + area.width() + 2, top + area.height() + 2);
+        let (Some(mut image), Some(mut image_mask)) =
+            (Pixmap::new(width, height), Mask::new(width, height))
+        else {
+            return;
+        };
+        // The bytes of each row in `pixmap` and `image`.
+        let rows = |bytes: u32| {
+            (0..area.height()).map(move |row| {
+                let start = (area.y() as u32 + row) as usize * size.0 as usize + area.x() as usize;
+                let image_start = (top + row) as usize * width as usize + left as usize;
+                let range = |start| {
+                    let start = start * bytes as usize;
+                    start..start + (area.width() * bytes) as usize
+                };
+                (range(start), range(image_start))
+            })
+        };
+        for (row, image_row) in rows(4) {
+            image.data_mut()[image_row].copy_from_slice(&pixmap.data()[row]);
+        }
+        if let Some(mask) = mask {
+            for (row, image_row) in rows(1) {
+                image_mask.data_mut()[image_row].copy_from_slice(&mask.data()[row]);
+            }
+        }
+        let (x, y) = (left as i32 - area.x(), top as i32 - area.y());
+        let transform = transform.post_translate(x as f32, y as f32);
+        let image_mask = mask.map(|_| &image_mask);
+        image.stroke_path(path, paint, stroke, transform, image_mask);
+        for (row, image_row) in rows(4) {
+            pixmap.data_mut()[row].copy_from_slice(&image.data()[image_row]);
+        }
+    }
+}
+
 /// The overflow clips around the element that is being drawn.
 #[derive(Default)]
 struct Clips {
@@ -635,27 +756,32 @@ struct Clips {
 
 impl Clips {
     /// Call `draw`, which paints inside of `bounds`, with a mask if the clips cut something off.
-    /// `bounds` is in physical pixels, `smooth` means that `draw` paints partly covered ones.
+    /// `bounds` is in pixels of the pixmap, `smooth` means that `draw` paints partly covered ones.
     fn paint(
         &mut self,
         pixmap: &mut Pixmap,
-        scale: f32,
+        view: View,
         bounds: Rect,
         smooth: bool,
         draw: impl FnOnce(&mut Pixmap, Option<&Mask>),
     ) {
         if self.stack.is_empty() {
-            return draw(pixmap, None);
+            // Hairlines are wider than `bounds`.
+            let reach = bounds.outset(1.0, 1.0);
+            if reach.is_some_and(|reach| visible_pixels(pixmap, reach).is_some()) {
+                draw(pixmap, None);
+            }
+            return;
         }
         let Some(area) = visible_pixels(pixmap, bounds).map(|area| area.to_rect()) else {
             return;
         };
-        let Some(visible) = self.intersect(area, scale, |_| true) else {
+        let Some(visible) = self.intersect(area, view, |_| true) else {
             return;
         };
         if !self.is_complete {
             let is_rounded = self.stack.iter().any(|(_, radii)| has_radii(radii));
-            self.is_complete = is_rounded && self.fill_rounded_mask(pixmap, scale).is_some();
+            self.is_complete = is_rounded && self.fill_rounded_mask(pixmap, view).is_some();
         }
         if self.is_complete {
             draw(pixmap, self.mask.as_ref());
@@ -671,30 +797,31 @@ impl Clips {
     fn intersect(
         &self,
         rect: Rect,
-        scale: f32,
+        view: View,
         matches: impl Fn(&BorderRadiuses) -> bool,
     ) -> Option<Rect> {
         let mut clips = self.stack.iter().filter(|(_, radii)| matches(radii));
         clips.try_fold(rect, |rect, (pos, _)| {
-            rect.intersect(&physical_rect(*pos, scale)?)
+            rect.intersect(&view.rect(*pos)?)
                 .filter(|rect| !rect.is_empty())
         })
     }
 
     /// Fill the mask with all clips, or return `None` if the budget for rounded ones is spent.
-    fn fill_rounded_mask(&mut self, pixmap: &Pixmap, scale: f32) -> Option<()> {
+    fn fill_rounded_mask(&mut self, pixmap: &Pixmap, view: View) -> Option<()> {
         let canvas = canvas(pixmap)?;
-        let square = self.intersect(canvas, scale, |radii| !has_radii(radii))?;
+        let square = self.intersect(canvas, view, |radii| !has_radii(radii))?;
         let rounded = self.stack.iter().filter(|(_, radii)| has_radii(radii));
-        let area = self.intersect(canvas, scale, |_| true)?;
+        let area = self.intersect(canvas, view, |_| true)?;
 
         // The setup of a path takes as long as some 1,000 pixels.
         let cost = (pixel_count(area.round_out()?) + 1_000) * rounded.clone().count() as u64;
         let filled = ROUNDED_CLIP_PIXELS.get() + cost;
-        if filled > max_background_pixels(pixmap) {
+        if filled > view.max_background_pixels() {
             return None;
         }
         ROUNDED_CLIP_PIXELS.set(filled);
+        let scale = view.scale;
         let paths = rounded
             .map(|(pos, radii)| {
                 build_rounded_rect_path(
@@ -712,7 +839,8 @@ impl Clips {
                         bottom_left_x: radii.bottom_left_x * scale,
                         bottom_left_y: radii.bottom_left_y * scale,
                     },
-                )
+                )?
+                .transform(view.offset())
             })
             .collect::<Option<Vec<_>>>()?;
         self.fill_mask(pixmap, area, square, &paths)
@@ -777,6 +905,8 @@ pub struct PixbufContainer {
     base_url: String,
     caption: String,
     scale_factor: f32,
+    /// The document's pixel in the top left corner of `pixmap`.
+    origin: (u32, u32),
     ignore_overflow_clips: bool,
     last_anchor_click: Option<String>,
     current_cursor: String,
@@ -798,12 +928,15 @@ impl PixbufContainer {
     /// (`width * scale_factor`, `height * scale_factor`), while the viewport
     /// stores the logical size. At scale 1.0 this behaves identically to `new()`.
     pub fn new_with_scale(width: u32, height: u32, scale_factor: f32) -> Self {
-        let phys_w = ((width as f32) * scale_factor).ceil() as u32;
-        let phys_h = ((height as f32) * scale_factor).ceil() as u32;
-        let pixmap =
-            tiny_skia::Pixmap::new(phys_w.max(1), phys_h.max(1)).expect("failed to create pixmap");
+        let viewport = Position {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32,
+            height: height as f32,
+        };
+        let (phys_w, phys_h) = physical_size(viewport, scale_factor);
         Self {
-            pixmap,
+            pixmap: new_pixmap(phys_w, phys_h),
             font_library: FONT_LIBRARY.with(Rc::clone),
             fonts: Rc::new(RefCell::new(HashMap::new())),
             next_font_id: 1,
@@ -812,15 +945,11 @@ impl PixbufContainer {
             image_bytes: 0,
             pending_images: Vec::new(),
             requested_images: HashSet::new(),
-            viewport: Position {
-                x: 0.0,
-                y: 0.0,
-                width: width as f32,
-                height: height as f32,
-            },
+            viewport,
             base_url: String::new(),
             caption: String::new(),
             scale_factor,
+            origin: (0, 0),
             ignore_overflow_clips: false,
             last_anchor_click: None,
             current_cursor: String::new(),
@@ -832,12 +961,12 @@ impl PixbufContainer {
         self.pixmap.data()
     }
 
-    /// Get the pixmap width.
+    /// Get the pixmap width in physical pixels.
     pub fn width(&self) -> u32 {
         self.pixmap.width()
     }
 
-    /// Get the pixmap height.
+    /// Get the pixmap height in physical pixels.
     pub fn height(&self) -> u32 {
         self.pixmap.height()
     }
@@ -880,16 +1009,15 @@ impl PixbufContainer {
             anti_alias: false,
             ..Paint::default()
         };
-        let s = self.scale_factor;
-        let transform = Transform::from_scale(s, s);
+        let view = self.view();
         for rect in rects {
             if let (Some(r), Some(bounds)) = (
                 Rect::from_xywh(rect.x, rect.y, rect.width, rect.height),
-                physical_rect(*rect, s),
+                view.rect(*rect),
             ) {
                 self.clips
-                    .paint(&mut self.pixmap, s, bounds, false, |pixmap, mask| {
-                        pixmap.fill_rect(r, &paint, transform, mask);
+                    .paint(&mut self.pixmap, view, bounds, false, |pixmap, mask| {
+                        view.fill_rect(pixmap, r, &paint, mask);
                     });
             }
         }
@@ -944,13 +1072,54 @@ impl PixbufContainer {
     /// Resize the pixmap with a new scale factor, clearing all existing content.
     pub fn resize_with_scale(&mut self, width: u32, height: u32, scale_factor: f32) {
         self.scale_factor = scale_factor;
-        let phys_w = ((width as f32) * scale_factor).ceil() as u32;
-        let phys_h = ((height as f32) * scale_factor).ceil() as u32;
-        self.pixmap =
-            tiny_skia::Pixmap::new(phys_w.max(1), phys_h.max(1)).expect("failed to create pixmap");
-        self.clips.is_complete = false;
         self.viewport.width = width as f32;
         self.viewport.height = height as f32;
+        self.set_paint_area(0, 0, u32::MAX, u32::MAX);
+    }
+
+    /// Paint only a part of the document. [`resize`](Self::resize) and
+    /// [`resize_with_scale`](Self::resize_with_scale) return to the whole document.
+    ///
+    /// The area is in physical pixels from the top left corner of the document. For
+    /// [`Document::redraw_boxes`](crate::Document::redraw_boxes), multiply by the scale factor
+    /// and round outwards.
+    ///
+    /// - The area is cut to the size given to `new` or `resize`, so it never takes more memory
+    ///   than the whole document. An empty area leaves a single pixel and frees the rest.
+    /// - [`pixels`](Self::pixels), [`width`](Self::width) and [`height`](Self::height) describe
+    ///   the cut area.
+    /// - The old pixels and overflow clips are dropped. The new pixels are transparent.
+    /// - Layout, viewport, media features, fonts and image sizes don't change. The positions
+    ///   for [`Document::draw`](crate::Document::draw) and
+    ///   [`draw_selection_rects`](Self::draw_selection_rects) are still those in the document.
+    /// - A clip for `Document::draw` has to contain the area in whole document pixels, from
+    ///   `floor(left / scale)` to `ceil(right / scale)`, and the same for top and bottom.
+    ///   Otherwise the page background can end before the edge of the area. A `border-radius` of
+    ///   the `html` element rounds the corners of the clip. Elements outside of the clip aren't
+    ///   drawn, not even a letter or dot that sticks out of its box into the area.
+    /// - The limit for backgrounds and rounded clips is that of the whole document. So a small
+    ///   area can take as long as a full draw, and it can show more if the whole document
+    ///   exceeds the limit.
+    /// - The pixels are those of a render of the whole document. Only gradients, scaled images
+    ///   and pixels at the edge of the area can be rounded differently, and so can the smooth
+    ///   edges of round corners, dots and circles that the area cuts through.
+    pub fn set_paint_area(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        let (full_width, full_height) = physical_size(self.viewport, self.scale_factor);
+        self.origin = (x.min(full_width), y.min(full_height));
+        self.pixmap = new_pixmap(
+            width.min(full_width - self.origin.0),
+            height.min(full_height - self.origin.1),
+        );
+        self.clips = Clips::default();
+    }
+
+    fn view(&self) -> View {
+        View {
+            scale: self.scale_factor,
+            x: self.origin.0 as f32,
+            y: self.origin.1 as f32,
+            full: physical_size(self.viewport, self.scale_factor),
+        }
     }
 
     /// Create a `Paint` with a solid color.
@@ -977,7 +1146,8 @@ impl PixbufContainer {
             [point] => return self.draw_solid_fill(DrawContext::default(), layer, point.color),
             [first, .., last] => (first.offset, last.offset),
         };
-        let s = self.scale_factor;
+        let view = self.view();
+        let s = view.scale;
         let origin = layer.origin_box();
         // Measured with 10,000 stops.
         let cost = if points.len() > MAX_SHADER_STOPS {
@@ -986,17 +1156,16 @@ impl PixbufContainer {
             1
         };
         let (Some(rect), Some(tile)) = (
-            claim_pixels(&self.pixmap, layer, s, cost),
-            physical_rect(origin, s),
+            claim_pixels(&self.pixmap, layer, view, cost),
+            view.rect(origin),
         ) else {
             return;
         };
 
         let repeats = rect.intersect(&tile) != Some(rect);
         if !repeats && points.len() <= MAX_SHADER_STOPS && first >= 0.0 && last <= 1.0 {
-            if let Some(shader) = shader(color_points_to_stops(points), Transform::from_scale(s, s))
-            {
-                fill_layer(&mut self.pixmap, &mut self.clips, layer, s, shader);
+            if let Some(shader) = shader(color_points_to_stops(points), view.transform()) {
+                fill_layer(&mut self.pixmap, &mut self.clips, layer, view, shader);
             }
             return;
         }
@@ -1016,18 +1185,18 @@ impl PixbufContainer {
         };
         let columns: Vec<f32> = (0..area.width())
             .map(|x| center(left + x as f32, rect.left(), rect.right()))
-            .map(|x| in_tile(x, origin.x, origin.width))
+            .map(|x| in_tile(x + view.x, origin.x, origin.width))
             .collect();
         let rows = image.pixels_mut().chunks_exact_mut(columns.len());
         for (row, y) in rows.zip(0u32..) {
             let y = center(top + y as f32, rect.top(), rect.bottom());
-            let y = in_tile(y, origin.y, origin.height);
+            let y = in_tile(y + view.y, origin.y, origin.height);
             for (pixel, x) in row.iter_mut().zip(&columns) {
                 *pixel = color_at(points, offset_at(*x, y));
             }
         }
         let shader = pixel_shader(image.as_ref(), left, top);
-        fill_layer(&mut self.pixmap, &mut self.clips, layer, s, shader);
+        fill_layer(&mut self.pixmap, &mut self.clips, layer, view, shader);
     }
 
     /// Return a closure that measures text width for a given font handle.
@@ -1083,7 +1252,16 @@ fn shrink(pixmap: &Pixmap, width: u32, height: u32) -> Option<Pixmap> {
     Pixmap::from_vec(smaller.into_raw(), IntSize::from_wh(width, height)?)
 }
 
-/// `pos` in physical pixels, or `None` if it's empty or not finite.
+fn new_pixmap(width: u32, height: u32) -> Pixmap {
+    Pixmap::new(width.max(1), height.max(1)).expect("failed to create pixmap")
+}
+
+fn physical_size(viewport: Position, scale: f32) -> (u32, u32) {
+    let physical = |side: f32| ((side * scale).ceil() as u32).max(1);
+    (physical(viewport.width), physical(viewport.height))
+}
+
+/// `pos` in physical pixels of the document, or `None` if it's empty or not finite.
 fn physical_rect(pos: Position, scale: f32) -> Option<Rect> {
     Rect::from_xywh(
         pos.x * scale,
@@ -1094,14 +1272,14 @@ fn physical_rect(pos: Position, scale: f32) -> Option<Rect> {
     .filter(|rect| !rect.is_empty())
 }
 
-/// The part of the clip box that `background-repeat` covers, in physical pixels.
-fn painted_rect(layer: &BackgroundLayer, scale: f32) -> Option<Rect> {
-    let clip = physical_rect(layer.clip_box(), scale)?;
+/// The part of the clip box that `background-repeat` covers, in pixels of the pixmap.
+fn painted_rect(layer: &BackgroundLayer, view: View) -> Option<Rect> {
+    let clip = view.rect(layer.clip_box())?;
     let repeat = layer.repeat();
     if repeat == BackgroundRepeat::Repeat {
         return Some(clip);
     }
-    let tile = physical_rect(layer.origin_box(), scale)?;
+    let tile = view.rect(layer.origin_box())?;
     let columns = match repeat {
         BackgroundRepeat::RepeatX => clip,
         _ => tile,
@@ -1115,8 +1293,9 @@ fn painted_rect(layer: &BackgroundLayer, scale: f32) -> Option<Rect> {
         .filter(|rect| !rect.is_empty())
 }
 
-/// Outline of the clip box in physical pixels, or `None` if its corners are square.
-fn rounded_clip_path(layer: &BackgroundLayer, scale: f32) -> Option<tiny_skia::Path> {
+/// Outline of the clip box in the pixmap, or `None` if its corners are square.
+fn rounded_clip_path(layer: &BackgroundLayer, view: View) -> Option<tiny_skia::Path> {
+    let scale = view.scale;
     let (border, clip, radii) = (layer.border_box(), layer.clip_box(), layer.border_radius());
     let left = clip.x - border.x;
     let top = clip.y - border.y;
@@ -1154,7 +1333,8 @@ fn rounded_clip_path(layer: &BackgroundLayer, scale: f32) -> Option<tiny_skia::P
             bottom_left_x,
             bottom_left_y,
         },
-    )
+    )?
+    .transform(view.offset())
 }
 
 fn canvas(pixmap: &Pixmap) -> Option<Rect> {
@@ -1172,39 +1352,58 @@ fn pixel_count(area: IntRect) -> u64 {
     u64::from(area.width()) * u64::from(area.height())
 }
 
-fn max_background_pixels(pixmap: &Pixmap) -> u64 {
-    let pixels = u64::from(pixmap.width()) * u64::from(pixmap.height());
-    MAX_BACKGROUND_COVERS * pixels.max(1_000_000)
-}
-
 /// The area to paint of a layer, or `None` if it's not visible or the draw's budget is spent.
-fn claim_pixels(pixmap: &Pixmap, layer: &BackgroundLayer, scale: f32, cost: u64) -> Option<Rect> {
-    let rect = painted_rect(layer, scale)?;
+fn claim_pixels(pixmap: &Pixmap, layer: &BackgroundLayer, view: View, cost: u64) -> Option<Rect> {
+    let rect = painted_rect(layer, view)?;
     let pixels = pixel_count(visible_pixels(pixmap, rect)?);
     let painted = BACKGROUND_PIXELS.get();
     BACKGROUND_PIXELS.set(painted + pixels * cost);
-    (painted < max_background_pixels(pixmap)).then_some(rect)
+    (painted < view.max_background_pixels()).then_some(rect)
 }
 
-/// Paint the area of a background layer. `shader` works in physical pixels.
+/// tiny-skia rounds partly covered pixels of a rect in another way when it's painted as a path.
+fn fill_rect(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    paint: &Paint,
+    as_path: bool,
+    transform: Transform,
+    mask: Option<&Mask>,
+) {
+    if as_path {
+        let path = PathBuilder::from_rect(rect);
+        pixmap.fill_path(&path, paint, FillRule::Winding, transform, mask);
+    } else {
+        pixmap.fill_rect(rect, paint, transform, mask);
+    }
+}
+
+/// Paint the area of a background layer. `shader` works in pixels of the pixmap.
 fn fill_layer(
     pixmap: &mut Pixmap,
     clips: &mut Clips,
     layer: &BackgroundLayer,
-    scale: f32,
+    view: View,
     shader: Shader,
 ) {
-    let Some(rect) = painted_rect(layer, scale) else {
+    let Some(rect) = painted_rect(layer, view) else {
         return;
     };
     let mut paint = Paint {
         shader,
         ..Paint::default()
     };
-    let Some(path) = rounded_clip_path(layer, scale) else {
+    let Some(path) = rounded_clip_path(layer, view) else {
         let smooth = rect.round_out().map(|pixels| pixels.to_rect()) != Some(rect);
-        clips.paint(pixmap, scale, rect, smooth, |pixmap, mask| {
-            pixmap.fill_rect(rect, &paint, Transform::identity(), mask);
+        clips.paint(pixmap, view, rect, smooth, |pixmap, mask| {
+            fill_rect(
+                pixmap,
+                rect,
+                &paint,
+                view.is_tiled(),
+                Transform::identity(),
+                mask,
+            );
         });
         return;
     };
@@ -1219,10 +1418,14 @@ fn fill_layer(
         let Some(mut image) = Pixmap::new(area.width(), area.height()) else {
             return;
         };
-        image.fill_rect(rect, &paint, Transform::from_translate(-x, -y), None);
+        // In the whole document, `x` and `y` are only zero for a box in its corner.
+        let (left, top) = (path.bounds().left() + view.x, path.bounds().top() + view.y);
+        let as_path = left >= 1.0 || top >= 1.0;
+        let transform = Transform::from_translate(-x, -y);
+        fill_rect(&mut image, rect, &paint, as_path, transform, None);
         paint.shader = pixel_shader(part.insert(image).as_ref(), x, y);
     }
-    clips.paint(pixmap, scale, rect, true, |pixmap, mask| {
+    clips.paint(pixmap, view, rect, true, |pixmap, mask| {
         pixmap.fill_path(
             &path,
             &paint,
@@ -1494,7 +1697,8 @@ impl DocumentContainer for PixbufContainer {
         };
 
         // Scale logical positions from litehtml to physical pixel coords
-        let s = self.scale_factor;
+        let view = self.view();
+        let s = view.scale;
         let x = (pos.x * s).round();
         let baseline = ((pos.y + font_data.metrics.ascent) * s).round();
 
@@ -1503,10 +1707,9 @@ impl DocumentContainer for PixbufContainer {
         let line_end = ((pos.x + pos.width) * s).round();
         let draw_line = |pixmap: &mut Pixmap, clips: &mut Clips, line, y: f32| {
             if decoration.lines.contains(line) && line_end > x {
-                if let Some(rect) =
-                    Rect::from_xywh(x, y.round(), line_end - x, decoration.thickness)
-                {
-                    clips.paint(pixmap, s, rect, false, |pixmap, mask| {
+                let (left, top) = (x - view.x, y.round() - view.y);
+                if let Some(rect) = Rect::from_xywh(left, top, line_end - x, decoration.thickness) {
+                    clips.paint(pixmap, view, rect, false, |pixmap, mask| {
                         pixmap.fill_rect(rect, &line_paint, Transform::identity(), mask);
                     });
                 }
@@ -1519,22 +1722,22 @@ impl DocumentContainer for PixbufContainer {
 
         // Ink further away from a glyph's origin than this isn't expected.
         let reach = font_data.size * 4.0;
-        let width = pixmap.width() as f32;
-        let height = pixmap.height() as f32;
+        let right = view.x + pixmap.width() as f32;
+        let bottom = view.y + pixmap.height() as f32;
         for glyph in &shaped.glyphs {
             let glyph_y = baseline + glyph.line_top;
             let glyph_x = x + glyph.x;
-            if glyph_y + reach < 0.0
-                || glyph_y - reach > height
-                || glyph_x + glyph.width + reach < 0.0
-                || glyph_x - reach > width
+            if glyph_y + reach < view.y
+                || glyph_y - reach > bottom
+                || glyph_x + glyph.width + reach < view.x
+                || glyph_x - reach > right
             {
                 continue;
             }
             if let Some(image) = library.glyph_image(glyph.physical.cache_key) {
-                let left = x as i32 + glyph.physical.x + image.placement.left;
-                let top = glyph_y as i32 + glyph.physical.y - image.placement.top;
-                draw_glyph(pixmap, clips, s, &image, left, top, color);
+                let left = x as i32 - view.x as i32 + glyph.physical.x + image.placement.left;
+                let top = glyph_y as i32 - view.y as i32 + glyph.physical.y - image.placement.top;
+                draw_glyph(pixmap, clips, view, &image, left, top, color);
             }
         }
 
@@ -1561,20 +1764,21 @@ impl DocumentContainer for PixbufContainer {
             }
         }
 
-        let s = self.scale_factor;
+        let view = self.view();
+        let s = view.scale;
         let pos = marker.pos();
         let paint = Self::solid_paint(marker.color());
-        let transform = Transform::from_scale(s, s);
+        let transform = view.transform();
         // The stroke of a circle is centered on the edge of its box.
-        let Some(bounds) = physical_rect(pos, s).and_then(|rect| rect.outset(s, s)) else {
+        let Some(bounds) = view.rect(pos).and_then(|rect| rect.outset(s, s)) else {
             return;
         };
 
         self.clips
-            .paint(&mut self.pixmap, s, bounds, true, |pixmap, mask| {
+            .paint(&mut self.pixmap, view, bounds, true, |pixmap, mask| {
                 if marker_type == ListStyleType::Square {
                     if let Some(rect) = Rect::from_xywh(pos.x, pos.y, pos.width, pos.height) {
-                        pixmap.fill_rect(rect, &paint, transform, mask);
+                        view.fill_rect(pixmap, rect, &paint, mask);
                     }
                     return;
                 }
@@ -1591,7 +1795,7 @@ impl DocumentContainer for PixbufContainer {
                         width: 1.0,
                         ..Stroke::default()
                     };
-                    pixmap.stroke_path(&path, &paint, &stroke, transform, mask);
+                    view.stroke_path(pixmap, &path, &paint, &stroke, mask);
                 }
             });
     }
@@ -1617,18 +1821,21 @@ impl DocumentContainer for PixbufContainer {
         url: &str,
         _base_url: &str,
     ) {
+        let view = self.view();
         let Some(image) = self.images.get_mut(url) else {
             return;
         };
-        let s = self.scale_factor;
-        let (Some(rect), Some(tile)) = (
-            claim_pixels(&self.pixmap, layer, s, 1),
-            physical_rect(layer.origin_box(), s),
+        let origin = layer.origin_box();
+        let (Some(rect), Some(tile), Some(moved_tile)) = (
+            claim_pixels(&self.pixmap, layer, view, 1),
+            // Not moved, because rounding the height of a repeated tile adds up.
+            physical_rect(origin, view.scale),
+            view.rect(origin),
         ) else {
             return;
         };
-        let one_column = tile.left() <= rect.left() && tile.right() >= rect.right();
-        let one_row = tile.top() <= rect.top() && tile.bottom() >= rect.bottom();
+        let one_column = moved_tile.left() <= rect.left() && moved_tile.right() >= rect.right();
+        let one_row = moved_tile.top() <= rect.top() && moved_tile.bottom() >= rect.bottom();
         let one_tile = one_column && one_row;
         let image = image.level(tile.width(), tile.height());
         let (scale_x, x) = image_axis(
@@ -1652,22 +1859,21 @@ impl DocumentContainer for PixbufContainer {
             },
             FilterQuality::Bilinear,
             1.0,
-            Transform::from_row(scale_x, 0.0, 0.0, scale_y, x, y),
+            Transform::from_row(scale_x, 0.0, 0.0, scale_y, x - view.x, y - view.y),
         );
-        fill_layer(&mut self.pixmap, &mut self.clips, layer, s, shader);
+        fill_layer(&mut self.pixmap, &mut self.clips, layer, view, shader);
     }
 
     fn draw_solid_fill(&mut self, _hdc: DrawContext, layer: &BackgroundLayer, color: Color) {
-        if color.a == 0
-            || color.a < 255 && claim_pixels(&self.pixmap, layer, self.scale_factor, 1).is_none()
-        {
+        let view = self.view();
+        if color.a == 0 || color.a < 255 && claim_pixels(&self.pixmap, layer, view, 1).is_none() {
             return;
         }
         fill_layer(
             &mut self.pixmap,
             &mut self.clips,
             layer,
-            self.scale_factor,
+            view,
             Shader::SolidColor(tiny_skia::Color::from_rgba8(
                 color.r, color.g, color.b, color.a,
             )),
@@ -1746,8 +1952,7 @@ impl DocumentContainer for PixbufContainer {
         draw_pos: Position,
         _root: bool,
     ) {
-        let s = self.scale_factor;
-        let transform = Transform::from_scale(s, s);
+        let view = self.view();
         let Position {
             x,
             y,
@@ -1769,14 +1974,17 @@ impl DocumentContainer for PixbufContainer {
             (right, x + w - right.width, y, right.width, h, false),
         ] {
             // Round dots reach past the ends of the line.
-            let reach = border.width * s;
-            let bounds = Rect::from_xywh(x * s, y * s, w * s, h * s);
-            let Some(bounds) = bounds.and_then(|bounds| bounds.outset(reach, reach)) else {
+            let reach = border.width * view.scale;
+            let bounds = Rect::from_xywh(x, y, w, h).and_then(|rect| {
+                let rect = rect.transform(view.transform())?;
+                rect.outset(reach, reach)
+            });
+            let Some(bounds) = bounds else {
                 continue;
             };
             self.clips
-                .paint(&mut self.pixmap, s, bounds, true, |pixmap, mask| {
-                    draw_border_side(pixmap, mask, border, x, y, w, h, horizontal, transform);
+                .paint(&mut self.pixmap, view, bounds, true, |pixmap, mask| {
+                    draw_border_side(pixmap, mask, border, x, y, w, h, horizontal, view);
                 });
         }
     }
@@ -1862,7 +2070,7 @@ impl DocumentContainer for PixbufContainer {
 fn draw_glyph(
     pixmap: &mut Pixmap,
     clips: &mut Clips,
-    scale: f32,
+    view: View,
     image: &SwashImage,
     left: i32,
     top: i32,
@@ -1890,7 +2098,7 @@ fn draw_glyph(
         return;
     };
     let row_len = width as usize * bytes;
-    clips.paint(pixmap, scale, bounds.to_rect(), false, |pixmap, mask| {
+    clips.paint(pixmap, view, bounds.to_rect(), false, |pixmap, mask| {
         for y in rows {
             let row = &image.data[y * row_len..][..row_len];
             for x in columns.clone() {
@@ -1993,7 +2201,7 @@ fn draw_border_side(
     w: f32,
     h: f32,
     horizontal: bool,
-    transform: Transform,
+    view: View,
 ) {
     if border.width <= 0.0 || matches!(border.style, BorderStyle::None | BorderStyle::Hidden) {
         return;
@@ -2018,7 +2226,7 @@ fn draw_border_side(
         | BorderStyle::Inset
         | BorderStyle::Outset => {
             if let Some(rect) = Rect::from_xywh(x, y, w.max(0.001), h.max(0.001)) {
-                pixmap.fill_rect(rect, &paint, transform, mask);
+                view.fill_rect(pixmap, rect, &paint, mask);
             }
         }
         BorderStyle::Dashed => {
@@ -2039,7 +2247,7 @@ fn draw_border_side(
                     dash: StrokeDash::new(vec![dash_len, dash_len], 0.0),
                     ..Stroke::default()
                 };
-                pixmap.stroke_path(&path, &paint, &stroke, transform, mask);
+                view.stroke_path(pixmap, &path, &paint, &stroke, mask);
             }
         }
         BorderStyle::Dotted => {
@@ -2061,7 +2269,7 @@ fn draw_border_side(
                     dash: StrokeDash::new(vec![0.001, dot * 2.0], 0.0),
                     ..Stroke::default()
                 };
-                pixmap.stroke_path(&path, &paint, &stroke, transform, mask);
+                view.stroke_path(pixmap, &path, &paint, &stroke, mask);
             }
         }
         BorderStyle::None | BorderStyle::Hidden => {}
@@ -2244,7 +2452,11 @@ mod tests {
     }
 
     fn fonts_installed() -> bool {
-        FONT_LIBRARY.with(|library| !library.borrow().system.db().is_empty())
+        let installed = FONT_LIBRARY.with(|library| !library.borrow().system.db().is_empty());
+        if !installed {
+            eprintln!("skipped: no font is installed");
+        }
+        installed
     }
 
     /// Render and call `check` with the pixels and the fonts of the document.
@@ -2515,6 +2727,210 @@ mod tests {
     }
 
     #[test]
+    fn test_table_overflow() {
+        let table = |css: &str, rows: &str| {
+            format!(
+                "<table cellspacing=0 style='width:100px;border-radius:20px;\
+                 overflow:hidden;{css}'>{rows}</table>"
+            )
+        };
+        let row = "<tr><td style='padding:0;background:red'><div style='height:50px'></div>";
+        let caption = |side: &str| {
+            let caption = "<caption style='height:20px;background:lime;caption-side:";
+            format!("{caption}{side}'></caption>{row}")
+        };
+        for scale in [1.0, 1.5, 2.0] {
+            let check = |name: &str, html: &str, expected: &[(f32, f32, [u8; 4])]| {
+                let c = render(html, scale);
+                for (x, y, color) in expected {
+                    assert_eq!(pixel(&c, *x, *y), *color, "{name} {x},{y} scale {scale}");
+                }
+            };
+            let square = [(1.0, 1.0, RED), (98.0, 48.0, RED)];
+            let rounded = [
+                (1.0, 1.0, NONE),
+                (98.0, 1.0, NONE),
+                (1.0, 48.0, NONE),
+                (98.0, 48.0, NONE),
+                (50.0, 1.0, RED),
+                (1.0, 25.0, RED),
+                (50.0, 49.0, RED),
+            ];
+            check("corners", &table("", row), &rounded);
+            check("visible", &table("overflow:visible", row), &square);
+            check(
+                "collapsed",
+                &table("border-collapse:collapse", row),
+                &square,
+            );
+            check(
+                "between the rows and the border",
+                &table("border:10px solid blue;padding:5px", row),
+                &[(9.0, 40.0, BLUE), (12.0, 40.0, NONE), (16.0, 16.0, RED)],
+            );
+            check(
+                "caption on top",
+                &table("", &caption("top")),
+                &[
+                    (1.0, 1.0, GREEN),
+                    (1.0, 19.0, GREEN),
+                    (1.0, 21.0, NONE),
+                    (50.0, 21.0, RED),
+                    (1.0, 68.0, NONE),
+                ],
+            );
+            check(
+                "caption at the bottom",
+                &table("", &caption("bottom")),
+                &[
+                    (1.0, 1.0, NONE),
+                    (1.0, 48.0, NONE),
+                    (50.0, 48.0, RED),
+                    (1.0, 51.0, GREEN),
+                    (1.0, 68.0, GREEN),
+                ],
+            );
+            check(
+                "content past the table",
+                &(table(
+                    "",
+                    "<tr><td style='padding:0'><div style='position:relative;left:50px;width:100px;height:50px;\
+                     background:red'></div>",
+                ) + "<div style='width:9px;height:9px;background:blue'></div>"),
+                &[(60.0, 25.0, RED), (101.0, 25.0, NONE), (1.0, 51.0, BLUE)],
+            );
+        }
+        let html = format!("<div style='height:9.4px'></div>{}", table("", row));
+        let c = render(&html, 1.0);
+        assert_eq!(pixel(&c, 50.0, 9.0), RED);
+    }
+
+    #[test]
+    fn test_attributes_survive_a_restyle() {
+        let html = "<style>.page{background:blue}table{height:90px}table:hover{color:#c00}</style>\
+            <body style='margin:0'><table width=300 height=20 bgcolor=#eee border=2 cellspacing=4 cellpadding=5>\
+            <tr height=40 bgcolor=yellow align=right valign=bottom>\
+            <td width=120 bgcolor=lime align=center valign=top><font color=red size=5 face=monospace>one</font>\
+            <td width=20 height=30 bgcolor=lime class=page style='width:90px'>two<td background=i>three\
+            <tr><td colspan=3><div align=center>four</div><p align=right>five</p><img src=i width=30 height=10>\
+            </table>";
+        let load = |html: &str, moves: &[(f32, f32)]| {
+            let mut c = PixbufContainer::new(400, 300);
+            c.load_image_data("i", &quarters(20));
+            let mut doc = crate::Document::from_html(html, &mut c, None, None).unwrap();
+            let _ = doc.render(400.0);
+            for (x, y) in moves {
+                assert!(doc.on_mouse_over(*x, *y, *x, *y));
+                let _ = doc.render(400.0);
+            }
+            doc.draw(DrawContext::default(), 0.0, 0.0, None);
+            drop(doc);
+            c
+        };
+        let plain = load(html, &[]);
+        let hovered = load(&html.replace("table:hover", "table"), &[]);
+        assert_eq!(pixel(&plain, 10.0, 12.0), GREEN);
+        assert_eq!(pixel(&plain, 135.0, 12.0), BLUE);
+        let (over, out) = ((10.0, 12.0), (390.0, 290.0));
+        for (moves, expected) in [
+            (&[over][..], &hovered),
+            (&[over, out], &plain),
+            (&[over, out, over], &hovered),
+        ] {
+            let c = load(html, moves);
+            let same = c.pixels() == expected.pixels();
+            assert!(same, "after {} moves", moves.len());
+        }
+    }
+
+    #[test]
+    fn test_table_caption_height() {
+        let html = "<style>caption{height:20px;background:lime}table:hover caption{height:0}\
+                    table{overflow:hidden;width:100px}td{padding:0;background:red}div{height:50px}\
+                    </style><body style='margin:0'><table cellspacing=0><caption></caption>\
+                    <tr><td><div></div></table>";
+        let border = html.replace("table{", "table{border-top:20px solid blue;");
+        let mut c = PixbufContainer::new(400, 120);
+        draw(&mut c, &border, |_| ());
+        for (y, color) in [(19.0, GREEN), (41.0, RED), (89.0, RED), (91.0, NONE)] {
+            assert_eq!(pixel(&c, 50.0, y), color, "{y}");
+        }
+
+        let mut c = PixbufContainer::new(400, 120);
+        let mut doc = crate::Document::from_html(html, &mut c, None, None).unwrap();
+        let _ = doc.render(400.0);
+        assert!(doc.on_mouse_over(9.0, 40.0, 9.0, 40.0));
+        let _ = doc.render(400.0);
+        doc.draw(DrawContext::default(), 0.0, 0.0, None);
+        drop(doc);
+        for (y, color) in [(1.0, RED), (49.0, RED), (51.0, NONE)] {
+            assert_eq!(pixel(&c, 50.0, y), color, "{y}");
+        }
+    }
+
+    #[test]
+    fn test_redraw_boxes_cover_all_changes() {
+        let pane = "<div style='width:80px;height:50px;overflow:auto;border:3px solid;padding:5px'>\
+                    <p>one<p>two<p style='position:relative;left:9px'>three\
+                    <i style='float:left'>four</i><i style='position:fixed;left:200px'>five</i></div>";
+        let link = "<div>one <a href=x>two <b>three</b></a></div>";
+        let row = "<table><caption>x</caption><tr><td>one<td>two</table>";
+        let style = "<style>p{margin:3px;background:lime}a:hover,tr:hover{background:red}</style>";
+        for (html, dy, x, y) in [
+            (pane, 7.0, 20.0, 20.0),
+            (pane, 100.0, 20.0, 20.0),
+            (link, 0.0, 40.0, 8.0),
+            (row, 0.0, 9.0, 35.0),
+        ] {
+            for scale in [1.0, 1.25, 2.0] {
+                let html = format!("<body style='margin:0'>{style}{html}");
+                let mut before = PixbufContainer::new_with_scale(400, 120, scale);
+                draw(&mut before, &html, |_| ());
+                let mut after = PixbufContainer::new_with_scale(400, 120, scale);
+                let mut doc = crate::Document::from_html(&html, &mut after, None, None).unwrap();
+                let _ = doc.render(400.0);
+                doc.on_mouse_over(x, y, x, y);
+                if dy != 0.0 {
+                    assert!(doc.on_scroll(0.0, dy, x, y, x, y).y > 0.0);
+                }
+                let boxes = doc.redraw_boxes();
+                doc.draw(DrawContext::default(), 0.0, 0.0, None);
+                drop(doc);
+
+                let width = after.width() as usize;
+                let pixels = before.pixels().chunks(4).zip(after.pixels().chunks(4));
+                let changed: Vec<_> = pixels
+                    .enumerate()
+                    .filter(|(_, (before, after))| before != after)
+                    .map(|(i, _)| ((i % width) as f32, (i / width) as f32))
+                    .collect();
+                assert!(!changed.is_empty(), "{html}");
+                for (x, y) in changed {
+                    let inside = boxes.iter().any(|b| {
+                        x >= ((b.x - 1.0) * scale).floor()
+                            && y >= ((b.y - 1.0) * scale).floor()
+                            && x < ((b.x + b.width + 1.0) * scale).ceil()
+                            && y < ((b.y + b.height + 1.0) * scale).ceil()
+                    });
+                    assert!(inside, "{x},{y} scale {scale} {boxes:?} {html}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_resize_frees_the_clip_mask() {
+        if !fonts_installed() {
+            return;
+        }
+        let clip = "<div style='overflow:hidden;border-radius:9px'>x</div>";
+        let mut c = render(clip, 1.0);
+        assert!(c.clips.mask.is_some());
+        c.resize(1, 1);
+        assert!(c.clips.mask.is_none());
+    }
+
+    #[test]
     fn test_rounded_clip_budget() {
         let html = "<body style='margin:0'><div style='overflow:hidden;border-radius:20px;\
                     height:40px;width:40px'><div style='overflow:hidden;width:30px'>\
@@ -2556,7 +2972,7 @@ mod tests {
         }
         drop(doc);
         c.resize(400, 120);
-        let max_background_pixels = max_background_pixels(&c.pixmap);
+        let max_background_pixels = c.view().max_background_pixels();
 
         let mut doc = crate::Document::from_html(&html, &mut c, None, None).unwrap();
         let _ = doc.render(400.0);
@@ -2972,6 +3388,9 @@ mod tests {
 
     #[test]
     fn test_fallback_family_is_the_same_for_all_weights() {
+        if !fonts_installed() {
+            return;
+        }
         for c in ['\u{65e5}', '\u{5d0}', '\u{e01}', '\u{3b1}', '\u{2603}'] {
             let mut db = INSTALLED.db.clone();
             let covers = |face: &&FaceInfo| {
@@ -3345,5 +3764,323 @@ mod tests {
         let media = c.get_media_features();
         assert_eq!((media.device_width, media.device_height), (300.0, 200.0));
         assert!((c.pt_to_px(11.0) - 14.667).abs() < 0.001);
+    }
+
+    /// Draw a page of 400 px width, or the part of it from `left`, `top` to `right`, `bottom`,
+    /// without a clip or with one that is `clip` px larger on each side.
+    fn draw_area(
+        html: &str,
+        height: u32,
+        scale: f32,
+        area: Option<[u32; 4]>,
+        clip: Option<f32>,
+    ) -> PixbufContainer {
+        let mut c = PixbufContainer::new_with_scale(400, height, scale);
+        let data = png(20, 20, |x, y| [(x * 12) as u8, (y * 12) as u8, 90, 255]);
+        c.load_image_data("i", &data);
+        if let Some([left, top, right, bottom]) = area {
+            c.set_paint_area(left, top, right - left, bottom - top);
+        }
+        let html = format!("<body style='margin:0;font-size:13px'>{html}");
+        let mut doc = crate::Document::from_html(&html, &mut c, None, None).unwrap();
+        let _ = doc.render(400.0);
+        let y = height as f32 - 80.0;
+        let moved = doc.on_scroll(0.0, 13.0, 50.0, y, 50.0, y);
+        assert_eq!(moved.y > 0.0, html.contains("overflow:auto"));
+        let [left, top, right, bottom] = area.map_or([0.0, 0.0, 400.0, height as f32], |area| {
+            let [left, top, right, bottom] = area.map(|edge| edge as f32 / scale);
+            [left.floor(), top.floor(), right.ceil(), bottom.ceil()]
+        });
+        let clip = clip.map(|margin| Position {
+            x: left - margin,
+            y: top - margin,
+            width: right - left + 2.0 * margin,
+            height: bottom - top + 2.0 * margin,
+        });
+        doc.draw(DrawContext::default(), 0.0, 0.0, clip);
+        drop(doc);
+        let selected = |x, y, width, height| Position {
+            x,
+            y,
+            width,
+            height,
+        };
+        c.draw_selection_rects(&[selected(30.5, 25.3, 60.0, 9.5)]);
+        c
+    }
+
+    /// Compare a render of `area` with the same pixels of the whole page.
+    fn assert_is_crop(
+        part: &PixbufContainer,
+        whole: &PixbufContainer,
+        area: [u32; 4],
+        tolerance: impl Fn([u8; 4], [u8; 4]) -> u8,
+        context: &str,
+    ) {
+        let [left, top, right, bottom] = area.map(|edge| edge as usize);
+        let width = whole.width() as usize;
+        let (right, bottom) = (right.min(width), bottom.min(whole.height() as usize));
+        assert_eq!(part.width() as usize, right - left);
+        assert_eq!(part.height() as usize, bottom - top);
+        let crop = whole.pixels().chunks(width * 4).skip(top);
+        for (row, expected) in part.pixels().chunks((right - left) * 4).zip(crop) {
+            let expected = &expected[left * 4..right * 4];
+            if row == expected {
+                continue;
+            }
+            for (actual, expected) in row.chunks(4).zip(expected.chunks(4)) {
+                let [actual, expected] = [actual, expected].map(|p| p.try_into().unwrap());
+                assert_near(actual, expected, tolerance(actual, expected), context);
+            }
+        }
+    }
+
+    /// Compare parts of a page with the whole. `cases` have the number of levels to be off at most.
+    fn assert_parts_are_crops(pages: &[(f32, u32)], clip: f32, cases: &[(u8, String)]) {
+        for &(scale, offset) in pages {
+            for (tolerance, html) in cases {
+                let html = match offset {
+                    0 => html.clone(),
+                    _ => format!("<div style='height:{offset}px'></div>{html}"),
+                };
+                for clip in [None, Some(clip)] {
+                    let whole = draw_area(&html, offset + 120, scale, None, clip);
+                    // Logical, with corners either inside or outside.
+                    for [left, top, right, bottom] in [
+                        [0, 0, 400, 120],
+                        [0, 1, 90, 45],
+                        [35, 0, 120, 47],
+                        [41, 33, 77, 46],
+                        [67, 31, 401, 130],
+                        [299, 100, 999, 999],
+                    ] {
+                        let physical = |edge: u32| (edge as f32 * scale) as u32;
+                        let area = [left, top + offset, right, bottom + offset].map(physical);
+                        let part = draw_area(&html, offset + 120, scale, Some(area), clip);
+                        let context = format!("{area:?} scale {scale} clip {clip:?} {html}");
+                        assert_is_crop(&part, &whole, area, |_, _| *tolerance, &context);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scale, and height of the empty space at the top.
+    const SMALL_PAGES: &[(f32, u32)] = &[(1.0, 0), (1.1, 0), (1.25, 0), (2.0, 0)];
+    /// tiny-skia works in tiles here.
+    const LARGE_PAGES: &[(f32, u32)] = &[(1.0, 8300), (1.1, 8300)];
+
+    fn overflow_hidden(css: &str, inner: &str) -> String {
+        format!("<div style='overflow:hidden;{css}'>{inner}</div>")
+    }
+
+    const ROUNDED: &str = "margin:9.7px;width:150.3px;height:60.4px;border-radius:12px";
+
+    #[test]
+    fn test_part_of_a_document_is_a_crop() {
+        let fill = "<div style='height:200px;background:red'></div>";
+        let boxed = |css: &str| {
+            format!("<div style='margin:9.7px;width:150.3px;height:60.4px;{css}'></div>")
+        };
+        let inner = overflow_hidden(
+            "margin:15.3px;width:90px;height:25px;border-radius:7px 0 3px",
+            fill,
+        );
+        let cases = [
+            (0, overflow_hidden(ROUNDED, fill)),
+            (0, overflow_hidden(ROUNDED, &inner)),
+            (0, overflow_hidden("margin:-9px;width:150.3px;height:70.3px;border-radius:6px", fill)),
+            (0, boxed("border:3px solid rgba(255,0,0,.5);border-left:5.5px dashed blue")),
+            (0, boxed("border:1px dashed;border-bottom:4px double lime")),
+            (0, boxed("border:2.3px solid;border-radius:12px;background:rgba(0,0,255,.6)")),
+            (0, boxed("background:blue")),
+            (0, "<ul style='margin:4px -8px;line-height:24px'><li><li><ul><li><ul><li></ul></ul></ul>".into()),
+            (0, boxed("background:url(i) 7px 3px")),
+            (0, boxed("background:url(i) -7px 3px;border-radius:9px")),
+            (1, boxed("background:url(i) 7px 3px/33px 17px")),
+            (1, boxed("background:url(i) 7px 3px/33px 17px no-repeat;border-radius:9px")),
+            (1, "<img src=i width=130 height=71 style='margin:9.3px'>".into()),
+            (2, boxed("background:linear-gradient(33deg,red,blue 40%,lime)")),
+            (2, boxed("background:linear-gradient(red,blue) 5px 5px/40px 21px")),
+            (2, boxed("background:linear-gradient(red,red) 9px 9px/67px 21px no-repeat;border-radius:9px")),
+            (2, boxed("background:radial-gradient(red,blue 40%,lime 120%);border-radius:9px")),
+            (2, boxed("background:conic-gradient(red,blue)")),
+        ];
+        assert_parts_are_crops(SMALL_PAGES, 0.0, &cases);
+        assert_parts_are_crops(LARGE_PAGES, 0.0, &cases);
+    }
+
+    #[test]
+    fn test_part_of_the_page_background_is_a_crop() {
+        let page = |css: &str| format!("<style>html{{height:120px;{css}}}</style>");
+        assert_parts_are_crops(
+            SMALL_PAGES,
+            0.0,
+            &[
+                (0, page("background:rgba(0,99,0,.5)")),
+                (0, page("background:url(i)")),
+                (
+                    2,
+                    page("background:linear-gradient(33deg,red,blue);height:100%"),
+                ),
+            ],
+        );
+
+        // litehtml puts the corners of the page at those of the clip.
+        let html = page("background:red;border-radius:9px");
+        let part = |clip| draw_area(&html, 120, 1.0, Some([100, 30, 140, 70]), clip);
+        assert_eq!(pixel(&part(None), 0.0, 0.0), RED);
+        assert_eq!(pixel(&part(Some(0.0)), 0.0, 0.0), NONE);
+        assert_eq!(pixel(&part(Some(0.0)), 20.0, 20.0), RED);
+    }
+
+    #[test]
+    fn test_part_of_a_text_is_a_crop() {
+        if !fonts_installed() {
+            return;
+        }
+        let text = "<b>Some</b> text, <u>WAVE</u> <s>fi</s> <i>and</i> <small>more</small> ";
+        let cases = [
+            (0, text.repeat(9)),
+            (0, overflow_hidden(&format!("{ROUNDED};color:rgba(9,9,99,.5)"), &text.repeat(5))),
+            (0, "<ol style='margin:4px -8px;line-height:24px'><li>one<li>two</ol>".into()),
+            (0, format!("<div style='{ROUNDED};overflow:auto;background:#eee'>{}</div>", text.repeat(9))),
+            (0, "<table border=1 style='overflow:hidden;border-radius:9px;margin:3px 9px;width:150px'><caption>x</caption>\
+                 <tr><td style='background:red'>one<td>two<tr><td>three<td>four</table>".into()),
+            (0, "<div style='height:900px;background:#dfd'>x</div><div style='position:fixed;left:9.7px;\
+                 bottom:40.3px;width:150px;height:60px;border-radius:9px;background:blue'>fixed</div>".into()),
+        ];
+        // Letters can stick out of their box, and litehtml only compares that with the clip.
+        assert_parts_are_crops(SMALL_PAGES, 20.0, &cases);
+        assert_parts_are_crops(LARGE_PAGES, 20.0, &cases);
+    }
+
+    #[test]
+    fn test_part_next_to_a_hairline() {
+        let boxed = |border: &str| {
+            format!(
+                "<div style='position:absolute;left:40px;top:30px;width:17px;height:13px;\
+                 border:{border}'></div>"
+            )
+        };
+        let circle = "<ul style='margin:21px 9px'><li style='list-style:circle'></ul>";
+        for html in [
+            boxed("1px dashed"),
+            boxed("1px dotted"),
+            boxed(".4px dashed"),
+            boxed(".4px dotted red"),
+            circle.to_string(),
+        ] {
+            for scale in [0.8, 1.0] {
+                let whole = render(&html, scale);
+                let [left, top, right, bottom] = bounds(&whole, |p| p[3] > 0)
+                    .unwrap()
+                    .map(|edge| edge as u32);
+                let tolerance = |a: [u8; 4], b: [u8; 4]| match (a[3], b[3]) {
+                    (0 | 255, 0 | 255) => 0,
+                    _ if html == circle => 96,
+                    _ => 0,
+                };
+                let mut areas = Vec::new();
+                for size in [1, 2, 9] {
+                    areas.extend((left - 3..right + 4).map(|x| [x, top, x + size, bottom + 1]));
+                    areas.extend((left - 3..right + 4).map(|x| [x, top + 2, x + size, top + 4]));
+                    areas.extend((top - 3..bottom + 4).map(|y| [left, y, right + 1, y + size]));
+                }
+                for area in areas {
+                    let mut c = PixbufContainer::new_with_scale(400, 120, scale);
+                    let [left, top, right, bottom] = area;
+                    c.set_paint_area(left, top, right - left, bottom - top);
+                    draw(&mut c, &format!("<body style='margin:0'>{html}"), |_| ());
+                    let context = format!("{area:?} scale {scale} {html}");
+                    assert_is_crop(&c, &whole, area, tolerance, &context);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_part_far_from_the_start_of_a_background() {
+        let area = [3, 29_950, 19, 29_970];
+        for background in [
+            "url(i)",
+            "url(i) 3px 5px/13px 7px",
+            "linear-gradient(red,blue) 0 0/9px 13px",
+            "radial-gradient(red,blue) 0 0/9px 13px",
+        ] {
+            for scale in [1.1, 1.25] {
+                let render = |area: Option<[u32; 4]>| {
+                    let mut c = PixbufContainer::new_with_scale(16, 30_000, scale);
+                    c.load_image_data("i", &quarters(8));
+                    if let Some([left, top, right, bottom]) = area {
+                        c.set_paint_area(left, top, right - left, bottom - top);
+                    }
+                    let html = format!(
+                        "<body style='margin:0'><div style='height:30000px;\
+                         background:{background}'></div>"
+                    );
+                    draw(&mut c, &html, |_| ());
+                    c
+                };
+                let context = format!("scale {scale} {background}");
+                assert_is_crop(&render(Some(area)), &render(None), area, |_, _| 2, &context);
+            }
+        }
+    }
+
+    #[test]
+    fn test_part_that_cuts_curves() {
+        let fill = "<div style='height:200px;background:red'></div>";
+        let circle = "width:100px;height:100px;border-radius:50px";
+        for html in [
+            format!("<div style='{circle};overflow:hidden'>{fill}</div>"),
+            format!("<div style='{circle};background:red'></div>"),
+        ] {
+            for scale in [1.0, 1.25, 2.0] {
+                let whole = render(&html, scale);
+                for area in [[13, 7, 60, 31], [71, 1, 83, 90], [5, 61, 300, 99]] {
+                    let mut c = PixbufContainer::new_with_scale(400, 120, scale);
+                    let [left, top, right, bottom] = area;
+                    c.set_paint_area(left, top, right - left, bottom - top);
+                    draw(&mut c, &format!("<body style='margin:0'>{html}"), |_| ());
+                    let tolerance = |a: [u8; 4], b: [u8; 4]| match (a[3], b[3]) {
+                        (0 | 255, 0 | 255) => 0,
+                        _ => 96,
+                    };
+                    let context = format!("{area:?} scale {scale} {html}");
+                    assert_is_crop(&c, &whole, area, tolerance, &context);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_paint_area_stays_in_the_document() {
+        let mut c = PixbufContainer::new_with_scale(400, 121, 1.5);
+        let budget = c.view().max_background_pixels();
+        c.set_clip(c.viewport, BorderRadiuses::default());
+        for (area, size) in [
+            ([0, 0, 600, 182], (600, 182)),
+            ([599, 181, 9, 9], (1, 1)),
+            ([590, 7, u32::MAX, 3], (10, 3)),
+            ([5, 7, 3, u32::MAX], (3, 175)),
+            ([5, 7, 0, 0], (1, 1)),
+            ([600, 182, 9, 9], (1, 1)),
+            ([u32::MAX, 0, 9, u32::MAX], (1, 182)),
+            ([u32::MAX; 4], (1, 1)),
+        ] {
+            let [x, y, width, height] = area;
+            c.pixmap.fill(tiny_skia::Color::BLACK);
+            c.set_paint_area(x, y, width, height);
+            assert_eq!((c.width(), c.height()), size, "{area:?}");
+            assert!(c.pixels().iter().all(|p| *p == 0));
+            assert!(c.clips.stack.is_empty());
+            assert_eq!(c.view().max_background_pixels(), budget);
+            let viewport = c.get_viewport();
+            assert_eq!((viewport.width, viewport.height), (400.0, 121.0));
+            draw(&mut c, "<p style='background:red'>text", |_| ());
+        }
+        c.resize(400, 121);
+        assert_eq!((c.width(), c.height(), c.origin), (600, 182, (0, 0)));
     }
 }

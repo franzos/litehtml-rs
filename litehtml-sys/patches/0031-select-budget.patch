@@ -1,0 +1,514 @@
+Every selector is tried on every element, and `:nth-child()` and `~` look at every
+sibling, so a page of 1 MB took minutes. Each stylesheet and each mouse event gets a
+fixed number of steps; elements after that keep the styles they have. `a + b` skips the
+siblings before b without reading them.
+Not on upstream master.
+
+diff --git a/include/litehtml/element.h b/include/litehtml/element.h
+index b0a8465..4007a04 100644
+--- a/include/litehtml/element.h
++++ b/include/litehtml/element.h
+@@ -15,6 +15,35 @@ namespace litehtml
+ 	class dumper;
+ 	class render_item;
+ 
++	// Units for the selector matching of one top-level call, shared by the calls below it.
++	class select_budget
++	{
++		const int	m_outer;
++		const bool	m_refill;
++	public:
++		// 10 times what Wikipedia, GitHub or MDN need, and less than 10 s on hostile pages.
++		static const int sheet_units = 1100000000;
++		static const int event_units = 160000000;
++		static inline thread_local int units = 0;
++
++		explicit select_budget(int refill_units, bool refill = true) : m_outer(units), m_refill(refill)
++		{
++			if(m_refill) units = refill_units;
++		}
++		~select_budget()
++		{
++			if(m_refill) units = m_outer;
++		}
++		select_budget(const select_budget&) = delete;
++
++		// Returns false once the units are used up.
++		static bool spend(size_t cost)
++		{
++			units = cost < (size_t)units ? units - (int)cost : 0;
++			return units > 0;
++		}
++	};
++
+ 	class element : public std::enable_shared_from_this<element>
+ 	{
+ 		friend class line_box;
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index bc3e2bb..498d2ed 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -33,6 +33,7 @@ namespace litehtml
+ 
+ 		void			select_all(const css_selector& selector, elements_list& res) override;
+ 		void			return_style_units(int& units);
++		size_t			class_check_cost() const;
+ 
+ 	public:
+ 		explicit html_tag(const shared_ptr<document>& doc);
+diff --git a/src/document.cpp b/src/document.cpp
+index 5546259..764f9ab 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -848,6 +848,7 @@ bool document::media_changed()
+ 	container()->get_media_features(m_media);
+ 	if (update_media_lists(m_media))
+ 	{
++		select_budget budget(select_budget::sheet_units);
+ 		m_root->refresh_styles();
+ 		m_root->compute_styles();
+ 		// The set of rendered elements can change across a media breakpoint
+@@ -884,6 +885,7 @@ bool document::lang_changed()
+ 		{
+ 			m_culture.clear();
+ 		}
++		select_budget budget(select_budget::sheet_units);
+ 		m_root->refresh_styles();
+ 		m_root->compute_styles();
+ 		return true;
+@@ -1142,6 +1144,11 @@ void document::append_children_from_string(element& parent, const char* str, boo
+ 		if (parent_render) parent_render->children().clear();
+ 	}
+ 
++	// Each sheet has units of its own for all children together.
++	select_budget budget(select_budget::sheet_units);
++	int page_units = select_budget::sheet_units;
++	int user_units = select_budget::sheet_units;
++
+ 	// Let's process created elements tree
+ 	for (const auto& child : child_elements)
+ 	{
+@@ -1155,10 +1162,14 @@ void document::append_children_from_string(element& parent, const char* str, boo
+ 		child->parse_attributes();
+ 
+ 		// Apply parsed styles.
++		std::swap(select_budget::units, page_units);
+ 		child->apply_stylesheet(m_styles);
++		std::swap(select_budget::units, page_units);
+ 
+ 		// Apply user styles if any
++		std::swap(select_budget::units, user_units);
+ 		child->apply_stylesheet(m_user_css);
++		std::swap(select_budget::units, user_units);
+ 
+ 		// Initialize m_css
+ 		child->compute_styles();
+diff --git a/src/el_before_after.cpp b/src/el_before_after.cpp
+index 0f18b73..de90e12 100644
+--- a/src/el_before_after.cpp
++++ b/src/el_before_after.cpp
+@@ -92,7 +92,8 @@ static const size_t content_character_units = 25;
+ 
+ bool litehtml::el_before_after_base::add_content(const element::ptr& el, size_t text_size)
+ {
+-	return get_document()->spend_style_units(content_element_units + text_size * content_character_units, m_content_units) &&
++	return select_budget::spend(50 + text_size) &&
++		   get_document()->spend_style_units(content_element_units + text_size * content_character_units, m_content_units) &&
+ 		   appendChild(el);
+ }
+ 
+diff --git a/src/element.cpp b/src/element.cpp
+index b6ee3d1..1a3d6b3 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -195,6 +195,7 @@ bool element::requires_styles_update()
+ 		if(used_style->m_selector->is_media_valid())
+ 		{
+ 			int res = select(*(used_style->m_selector), true);
++			if(select_budget::units == 0) return false;
+ 			if( (res == select_no_match && used_style->m_used) || (res == select_match && !used_style->m_used) )
+ 			{
+ 				return true;
+@@ -225,6 +226,7 @@ bool element::find_styles_changes( position::vector& redraw_boxes)
+ 		return false;
+ 	}
+ 
++	select_budget budget(select_budget::event_units, is_root());
+ 	bool ret = false;
+ 
+ 	if(requires_styles_update())
+@@ -328,7 +330,7 @@ string litehtml::element::get_counters_value(const string_vector& parameters)
+ 		string_vector values;
+ 
+ 		element::ptr current = shared_from_this();
+-		while (current != nullptr)
++		while (current != nullptr && select_budget::spend(6))
+ 		{
+ 			auto map_iterator = current->m_counter_values.find(counter_name_id);
+ 			if (map_iterator != current->m_counter_values.end()) {
+@@ -362,6 +364,7 @@ bool litehtml::element::find_counter(const string_id& counter_name_id, std::map<
+ 
+ 		// on each level, search previous siblings too
+ 		std::vector<element::ptr> siblings = current->get_siblings_before();
++		if(!select_budget::spend((1 + siblings.size()) * 6)) return false;
+ 		std::reverse(siblings.begin(), siblings.end());
+ 		for (const element::ptr& sibling : siblings) {
+ 			map_iterator = sibling->m_counter_values.find(counter_name_id);
+@@ -393,6 +396,7 @@ std::vector<element::ptr> litehtml::element::get_siblings_before() const
+ void litehtml::element::parse_counter_tokens(const string_vector& tokens, const int default_value, std::function<void(const string_id&, const int)> handler) const {
+ 	int pos = 0;
+ 	while (pos < (int) tokens.size()) {
++		if(!select_budget::spend(50)) return;
+ 		const string& name = tokens[pos];
+ 		int value = default_value;
+ 		if (pos < (int) tokens.size() - 1 && litehtml::is_number(tokens[pos + 1], false)) {
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 64c5223..01edff7 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -17,6 +17,13 @@
+ namespace litehtml
+ {
+ 
++// In units of about 5 ns, which is what skipping a selector of a long list takes.
++static const int select_cost = 2;
++static const int combinator_cost = 12;
++static const int attribute_cost = 4;
++static const int pseudo_class_cost = 4;
++static const int sibling_cost = 3;
++
+ litehtml::html_tag::html_tag(const std::shared_ptr<document>& doc) : element(doc)
+ {
+ 	m_tag = empty_id;
+@@ -136,6 +143,7 @@ litehtml::elements_list litehtml::html_tag::select_all(const string& selector )
+ 	css_selector sel;
+ 	sel.parse(selector, get_document()->mode());
+ 
++	select_budget budget(select_budget::sheet_units);
+ 	return select_all(sel);
+ }
+ 
+@@ -165,6 +173,7 @@ litehtml::element::ptr litehtml::html_tag::select_one( const string& selector )
+ 	css_selector sel;
+ 	sel.parse(selector, get_document()->mode());
+ 
++	select_budget budget(select_budget::sheet_units);
+ 	return select_one(sel);
+ }
+ 
+@@ -191,6 +200,9 @@ void litehtml::html_tag::apply_stylesheet( const litehtml::css& stylesheet )
+ 	const auto doc = get_document();
+ 	if(doc->style_units() == 0) return;
+ 
++	select_budget budget(select_budget::sheet_units, is_root());
++	if(!select_budget::spend(stylesheet.selectors().size() * class_check_cost())) return;
++
+ 	for(const auto& sel : stylesheet.selectors())
+ 	{
+ 		// optimization
+@@ -241,6 +253,7 @@ void litehtml::html_tag::apply_stylesheet( const litehtml::css& stylesheet )
+ 								el->add_style(*sel->m_style);
+ 							} else
+ 							{
++								select_budget::spend(m_children.size() * sibling_cost);
+ 								el->parent()->removeChild(el);
+ 							}
+ 						} else
+@@ -467,9 +480,14 @@ thread_local bool select_scope::no_ancestor = false;
+ thread_local size_t select_scope::calls = 0;
+ thread_local std::unordered_map<select_key, known_select, select_key_hash> select_scope::results;
+ 
++size_t html_tag::class_check_cost() const
++{
++	return 1 + m_classes.size() / 16;
++}
++
+ int	html_tag::select(const css_selector::vector& selector_list, bool apply_pseudo)
+ {
+-	for (auto sel : selector_list)
++	for (const auto& sel : selector_list)
+ 	{
+ 		if (int result = select(*sel, apply_pseudo))
+ 			return result;
+@@ -481,6 +499,7 @@ int litehtml::html_tag::select(const string& selector)
+ {
+ 	css_selector sel;
+ 	sel.parse(selector, get_document()->mode());
++	select_budget budget(select_budget::sheet_units);
+ 	return select(sel, true);
+ }
+ 
+@@ -492,10 +511,12 @@ int litehtml::html_tag::select(const css_selector& selector, bool apply_pseudo)
+ 		right_res = select(selector.m_right, apply_pseudo);
+ 		if(right_res == select_no_match || !selector.m_left)
+ 		{
+-			return right_res;
++			return select_budget::units > 0 ? right_res : select_no_match;
+ 		}
+ 	}
+ 
++	if(!select_budget::spend(combinator_cost)) return select_no_match;
++
+ 	// Nested calls ask for the same results exponentially often.
+ 	select_scope scope;
+ 	const select_key key = {this, &selector, apply_pseudo, false};
+@@ -509,6 +530,8 @@ int litehtml::html_tag::select(const css_selector& selector, bool apply_pseudo)
+ 	}
+ 	select_scope::no_ancestor = false;
+ 	int res = select_left(selector, right_res, apply_pseudo);
++	// Without units left, `:not()` turns the missing match into one.
++	if(select_budget::units == 0) return select_no_match;
+ 	scope.store(key, res);
+ 	return res;
+ }
+@@ -600,6 +623,8 @@ int litehtml::html_tag::select_left(const css_selector& selector, int right_res,
+ 
+ int litehtml::html_tag::select(const css_element_selector& selector, bool apply_pseudo)
+ {
++	if(!select_budget::spend(select_cost + selector.m_attrs.size() * class_check_cost())) return select_no_match;
++
+ 	if(selector.m_tag != star_id && selector.m_tag != m_tag)
+ 	{
+ 		return select_no_match;
+@@ -646,7 +671,7 @@ int litehtml::html_tag::select(const css_element_selector& selector, bool apply_
+ 		case select_pseudo_class:
+ 			if(apply_pseudo)
+ 			{
+-				if (select_pseudoclass(attr) == select_no_match)
++				if (!select_budget::spend(pseudo_class_cost) || select_pseudoclass(attr) == select_no_match)
+ 				{
+ 					return select_no_match;
+ 				}
+@@ -781,11 +806,18 @@ int html_tag::select_pseudoclass(const css_attribute_selector& sel)
+ // https://www.w3.org/TR/selectors-4/#attribute-selectors
+ int html_tag::select_attribute(const css_attribute_selector& sel)
+ {
+-	const char* sz_attr_value = get_attr(_s(sel.name).c_str());
++	auto attr = m_attrs.find(_s(sel.name));
++	if (attr == m_attrs.end()) return select_no_match;
+ 
+-	if (!sz_attr_value) return select_no_match;
++	const size_t length = attr->second.size();
++	size_t cost = attribute_cost + (length + sel.value.size()) / 16;
++	if (sel.matcher == attribute_contains_string || sel.matcher == attribute_contains_word)
++	{
++		cost += length * (2 + sel.value.size() / 256);
++	}
++	if (!select_budget::spend(cost)) return select_no_match;
+ 
+-	string attr_value = sel.caseless_match ? lowcase(sz_attr_value) : sz_attr_value;
++	string attr_value = sel.caseless_match ? lowcase(attr->second) : attr->second;
+ 
+ 	switch (sel.matcher)
+ 	{
+@@ -1353,6 +1385,7 @@ bool html_tag::is_nth_child(const element::ptr& el, int num, int off, bool of_ty
+ 	int idx = 1;
+ 	for(const auto& child : m_children)
+ 	{
++		if((num <= 0 && idx > off) || !select_budget::spend(sibling_cost)) return false;
+ 		if(child->css().get_display() != display_inline_text)
+ 		{
+ 			if(!selector_list.empty()) select_scope::count();
+@@ -1387,6 +1420,7 @@ bool html_tag::is_nth_last_child(const element::ptr& el, int num, int off, bool
+ 	int idx = 1;
+ 	for(auto child = m_children.rbegin(); child != m_children.rend(); child++)
+ 	{
++		if((num <= 0 && idx > off) || !select_budget::spend(sibling_cost)) return false;
+ 		if((*child)->css().get_display() != display_inline_text)
+ 		{
+ 			if(!selector_list.empty()) select_scope::count();
+@@ -1418,37 +1452,22 @@ bool html_tag::is_nth_last_child(const element::ptr& el, int num, int off, bool
+ 
+ litehtml::element::ptr litehtml::html_tag::find_adjacent_sibling( const element::ptr& el, const css_selector& selector, bool apply_pseudo /*= true*/, bool* is_pseudo /*= 0*/ )
+ {
+-	element::ptr ret;
+-	for(auto& e : m_children)
++	// Comparing pointers is much cheaper than reading the display value of every sibling.
++	size_t skipped = 0;
++	auto it = m_children.begin();
++	for(; it != m_children.end() && *it != el; ++it) skipped++;
++	if(!select_budget::spend(skipped * 3 / 4) || it == m_children.end()) return nullptr;
++
++	while(it != m_children.begin())
+ 	{
+-		if(e->css().get_display() != display_inline_text)
+-		{
+-			if(e == el)
+-			{
+-				if(ret)
+-				{
+-					int res = ret->select(selector, apply_pseudo);
+-					if(res != select_no_match)
+-					{
+-						if(is_pseudo)
+-						{
+-							if(res & select_match_pseudo_class)
+-							{
+-								*is_pseudo = true;
+-							} else
+-							{
+-								*is_pseudo = false;
+-							}
+-						}
+-						return ret;
+-					}
+-				}
+-				return nullptr;
+-			} else
+-			{
+-				ret = e;
+-			}
+-		}
++		const element::ptr& e = *--it;
++		if(!select_budget::spend(sibling_cost)) return nullptr;
++		if(e->css().get_display() == display_inline_text) continue;
++
++		int res = e->select(selector, apply_pseudo);
++		if(res == select_no_match) return nullptr;
++		if(is_pseudo) *is_pseudo = (res & select_match_pseudo_class) != 0;
++		return e;
+ 	}
+ 	return nullptr;
+ }
+@@ -1478,6 +1497,7 @@ element::ptr html_tag::find_first_child(const css_selector& selector, bool apply
+ 	bool search = !general;
+ 	for(const auto& e : m_children)
+ 	{
++		if(!select_budget::spend(sibling_cost)) return nullptr;
+ 		if(e->css().get_display() == display_inline_text) continue;
+ 		if(!search)
+ 		{
+@@ -1519,6 +1539,7 @@ litehtml::element::ptr litehtml::html_tag::find_sibling(const element::ptr& el,
+ 		element::ptr first = find_first_child(selector, apply_pseudo, first_res);
+ 		for(auto it = m_children.begin(); first && *it != el; ++it)
+ 		{
++			if(!select_budget::spend(sibling_cost)) return nullptr;
+ 			if(*it == first)
+ 			{
+ 				if(is_pseudo) *is_pseudo = (first_res & select_match_pseudo_class) != 0;
+@@ -1531,6 +1552,7 @@ litehtml::element::ptr litehtml::html_tag::find_sibling(const element::ptr& el,
+ 	element::ptr ret = nullptr;
+ 	for(auto& e : m_children)
+ 	{
++		if(!select_budget::spend(sibling_cost)) return nullptr;
+ 		if(e->css().get_display() != display_inline_text)
+ 		{
+ 			if(e == el)
+@@ -1564,6 +1586,7 @@ bool litehtml::html_tag::is_only_child(const element::ptr& el, bool of_type) con
+ 	int child_count = 0;
+ 	for(const auto& child : m_children)
+ 	{
++		if(!select_budget::spend(sibling_cost)) return false;
+ 		if(child->css().get_display() != display_inline_text)
+ 		{
+ 			if( !of_type || (of_type && el->tag() == child->tag()) )
+@@ -1643,6 +1666,26 @@ void litehtml::html_tag::add_style(const style& style)
+ 
+ void litehtml::html_tag::refresh_styles()
+ {
++	if(select_budget::units == 0) return;
++
++	std::vector<int> matches;
++	matches.reserve(m_used_styles.size());
++	for (const auto& usel : m_used_styles)
++	{
++		int apply = select_no_match;
++		if(usel->m_selector->is_media_valid())
++		{
++			apply = select(*usel->m_selector, false);
++			if((apply & select_match_pseudo_class) && !select(*usel->m_selector, true))
++			{
++				apply = select_no_match;
++			}
++		}
++		matches.push_back(apply);
++	}
++	// An incomplete result would undo rules that still match.
++	if(select_budget::units == 0) return;
++
+ 	for (auto& el : m_children)
+ 	{
+ 		if(el->css().get_display() != display_inline_text)
+@@ -1654,61 +1697,33 @@ void litehtml::html_tag::refresh_styles()
+ 	m_style.clear();
+ 	return_style_units(m_var_units);
+ 
+-	for (auto& usel : m_used_styles)
++	for (size_t i = 0; i < m_used_styles.size(); i++)
+ 	{
++		const auto& usel = m_used_styles[i];
++		const int apply = matches[i];
+ 		usel->m_used = false;
+ 
+-		if(usel->m_selector->is_media_valid())
+-		{
+-			int apply = select(*usel->m_selector, false);
++		if(apply == select_no_match) continue;
+ 
+-			if(apply != select_no_match)
++		const style& st = *usel->m_selector->m_style;
++		if(apply & select_match_with_after)
++		{
++			element::ptr el = get_element_after(st, false);
++			if(el)
+ 			{
+-				if(apply & select_match_pseudo_class)
+-				{
+-					if(select(*usel->m_selector, true))
+-					{
+-						if(apply & select_match_with_after)
+-						{
+-							element::ptr el = get_element_after(*usel->m_selector->m_style, false);
+-							if(el)
+-							{
+-								el->add_style(*usel->m_selector->m_style);
+-							}
+-						} else if(apply & select_match_with_before)
+-						{
+-							element::ptr el = get_element_before(*usel->m_selector->m_style, false);
+-							if(el)
+-							{
+-								el->add_style(*usel->m_selector->m_style);
+-							}
+-						}
+-						else
+-						{
+-							add_style(*usel->m_selector->m_style);
+-							usel->m_used = true;
+-						}
+-					}
+-				} else if(apply & select_match_with_after)
+-				{
+-					element::ptr el = get_element_after(*usel->m_selector->m_style, false);
+-					if(el)
+-					{
+-						el->add_style(*usel->m_selector->m_style);
+-					}
+-				} else if(apply & select_match_with_before)
+-				{
+-					element::ptr el = get_element_before(*usel->m_selector->m_style, false);
+-					if(el)
+-					{
+-						el->add_style(*usel->m_selector->m_style);
+-					}
+-				} else
+-				{
+-					add_style(*usel->m_selector->m_style);
+-					usel->m_used = true;
+-				}
++				el->add_style(st);
+ 			}
++		} else if(apply & select_match_with_before)
++		{
++			element::ptr el = get_element_before(st, false);
++			if(el)
++			{
++				el->add_style(st);
++			}
++		} else
++		{
++			add_style(st);
++			usel->m_used = true;
+ 		}
+ 	}
+ }

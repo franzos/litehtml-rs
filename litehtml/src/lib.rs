@@ -2070,17 +2070,6 @@ impl<'a> Element<'a> {
     /// Uses a single C call with a callback to avoid recomputing boxes N+1 times
     /// (which the count+index pattern would do).
     pub fn inline_boxes(&self) -> Vec<Position> {
-        unsafe extern "C" fn collect_box(
-            pos: *const sys::lh_position_t,
-            ctx: *mut std::ffi::c_void,
-        ) {
-            if pos.is_null() || ctx.is_null() {
-                return;
-            }
-            let out = &mut *(ctx as *mut Vec<Position>);
-            out.push(Position::from(*pos));
-        }
-
         let mut result: Vec<Position> = Vec::new();
         unsafe {
             sys::lh_element_get_inline_boxes(
@@ -2107,6 +2096,14 @@ impl<'a> Element<'a> {
     pub(crate) fn as_ptr(&self) -> *mut sys::lh_element_t {
         self.ptr
     }
+}
+
+unsafe extern "C" fn collect_box(pos: *const sys::lh_position_t, ctx: *mut c_void) {
+    if pos.is_null() || ctx.is_null() {
+        return;
+    }
+    let out = &mut *(ctx as *mut Vec<Position>);
+    out.push(Position::from(*pos));
 }
 
 /// A parsed HTML document. Wraps the C++ `litehtml::document` and ties its
@@ -2252,6 +2249,84 @@ impl<'a> Document<'a> {
     /// if a redraw is needed.
     pub fn on_mouse_leave(&mut self) -> bool {
         unsafe { sys::lh_document_on_mouse_leave(self.raw) != 0 }
+    }
+
+    /// Scroll an element with `overflow: auto` or `overflow: scroll`, as a mouse wheel does.
+    ///
+    /// `dx` and `dy` are in document pixels. Positive values bring up what is further to the
+    /// right or further down. `(x, y)` is the pointer in document coordinates,
+    /// `(client_x, client_y)` relative to the viewport. The latter decides what is hit inside of
+    /// `position: fixed` elements.
+    ///
+    /// Each axis moves the innermost element at the pointer that can still move in that
+    /// direction, so there can be two. If the element reaches its end, the rest of the distance
+    /// is dropped. The next call then moves the element around it.
+    ///
+    /// Returns the distance moved on each axis. It has the sign of `dx` or `dy` and is never
+    /// larger. 0 means that no element at the pointer can move further, so the event is left for
+    /// the page, which this method never scrolls. NaN and infinite distances count as 0.
+    ///
+    /// Everything inside of the element moves, positioned elements too, but not
+    /// `position: fixed` ones. Its own background and border stay in place. [`draw`](Self::draw),
+    /// [`Element::placement`] and the mouse events use the new position without another
+    /// [`render`](Self::render). To update hover styles, call
+    /// [`on_mouse_over`](Self::on_mouse_over).
+    ///
+    /// The offset survives [`render`](Self::render), which shortens it if the content shrinks.
+    /// It is lost when [`media_changed`](Self::media_changed) returns `true`. Nothing moves
+    /// before the first `render`. `overflow-x` and `overflow-y` aren't supported, and tables
+    /// don't scroll, only their cells.
+    pub fn on_scroll(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        x: f32,
+        y: f32,
+        client_x: f32,
+        client_y: f32,
+    ) -> Point {
+        let mut moved = sys::lh_point_t::default();
+        unsafe {
+            sys::lh_document_on_scroll(self.raw, dx, dy, x, y, client_x, client_y, &mut moved);
+        }
+        Point::from(moved)
+    }
+
+    /// The areas that the last mouse event or [`on_scroll`](Self::on_scroll) changed.
+    ///
+    /// [`on_mouse_over`](Self::on_mouse_over), [`on_lbutton_down`](Self::on_lbutton_down),
+    /// [`on_lbutton_up`](Self::on_lbutton_up), [`on_mouse_leave`](Self::on_mouse_leave) and
+    /// `on_scroll` replace the boxes of the event before. There are none if nothing changed.
+    /// [`render`](Self::render) leaves the boxes as they are, although the content moves.
+    ///
+    /// - After a mouse event: the border boxes of all elements that got another style, and of
+    ///   their children. Inline elements have one box per line.
+    /// - After `on_scroll`: the content box of each element that moved, one or two in total.
+    ///
+    /// The coordinates are those of a [`draw`](Self::draw) at `(0, 0)`. These are document
+    /// coordinates, and inner scrolling is included. Boxes in `position: fixed` elements are
+    /// relative to the viewport, plus the `x` and `y` that
+    /// [`DocumentContainer::get_viewport`] returns. `draw` ignores these two, so return 0 for
+    /// both.
+    ///
+    /// Boxes can overlap, repeat, have no size, and reach past the document or the element that
+    /// clips them. There are at most 1,000. Past that, the last box covers all others that are
+    /// left.
+    ///
+    /// `draw` rounds backgrounds to whole document pixels, so repaint 1 pixel more on every side.
+    /// Some paint lies further out: list markers, glyphs that are wider than their
+    /// advance, the background of `<html>` or `<body>` past the element, and descendants below
+    /// the children that inherit the new style and stick out.
+    pub fn redraw_boxes(&self) -> Vec<Position> {
+        let mut boxes: Vec<Position> = Vec::new();
+        unsafe {
+            sys::lh_document_get_redraw_boxes(
+                self.raw,
+                Some(collect_box),
+                &mut boxes as *mut Vec<Position> as *mut c_void,
+            );
+        }
+        boxes
     }
 
     /// Re-evaluate CSS media queries after the viewport or media features
@@ -2557,6 +2632,25 @@ mod tests {
     }
 
     #[test]
+    fn test_media_changed_keeps_attributes() {
+        let html = "<style>@media (max-width: 500px) { b { color: red } }</style>
+            <table width=300><tr height=70><td width=200><img width=30 height=10><b>x</b><td>y</table>";
+        let mut container = TestContainer::new();
+        let media_width = container.media_width.clone();
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        let sizes = |doc: &mut Document| {
+            let _ = doc.render(400.0);
+            let root = doc.root().unwrap();
+            ["table", "td", "img"].map(|tag| root.select_one(tag).unwrap().placement())
+        };
+        let before = sizes(&mut doc);
+        assert_eq!((before[2].width, before[2].height), (30.0, 10.0));
+        media_width.set(400.0);
+        assert!(doc.media_changed());
+        assert_eq!(sizes(&mut doc), before);
+    }
+
+    #[test]
     fn test_media_changed_keeps_inline_boxes() {
         let html = "<style>@media (max-width: 500px) { p { color: red } }</style><p><b>x</b></p>";
         let mut container = TestContainer::new();
@@ -2567,6 +2661,30 @@ mod tests {
         let _ = doc.render(400.0);
         let bold = doc.root().unwrap().select_one("b").unwrap();
         assert_eq!(bold.inline_boxes().len(), 1);
+    }
+
+    #[test]
+    fn test_generated_elements_keep_their_styles() {
+        let html = "<style>
+            *::before, *::after { padding-left: 50px }
+            a::before, a::after { content: 'x'; display: inline-block }
+            a:hover { color: red }
+            @media (max-width: 500px) { a { color: lime } }
+        </style><a>x</a>";
+        let mut container = TestContainer::new();
+        let media_width = container.media_width.clone();
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        let width = doc.render(800.0);
+        assert!(width > 100.0);
+        for _ in 0..2 {
+            assert!(doc.on_mouse_over(65.0, 10.0, 65.0, 10.0));
+            assert_eq!(doc.render(800.0), width);
+            assert!(doc.on_mouse_leave());
+            assert_eq!(doc.render(800.0), width);
+        }
+        media_width.set(400.0);
+        assert!(doc.media_changed());
+        assert_eq!(doc.render(800.0), width);
     }
 
     #[test]
@@ -2753,6 +2871,244 @@ mod tests {
         // Point (10, 10) should hit something in a rendered document
         let el = doc.get_element_by_point(10.0, 10.0, 10.0, 10.0);
         assert!(el.is_some(), "should find an element at (10, 10)");
+    }
+
+    /// Three nested elements that scroll, with 20, 30 and 40 px to go.
+    const PANES: &str = "<style>body{margin:0}div{overflow:auto}</style>\
+        <div id=a style='height:200px'><div id=b style='height:150px'>\
+        <div id=c style='height:100px;width:100px'><p style='margin:0;height:120px;width:110px'>x</p>\
+        </div><p style='margin:0;height:80px'></p></div><p style='margin:0;height:90px'></p></div>";
+
+    fn top(doc: &Document, selector: &str) -> f32 {
+        let element = doc.root().unwrap().select_one(selector).unwrap();
+        element.placement().y
+    }
+
+    fn area(x: f32, y: f32, width: f32, height: f32) -> Position {
+        Position {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn test_on_scroll_passes_on_to_the_parent() {
+        let mut container = TestContainer::new();
+        let mut doc = Document::from_html(PANES, &mut container, None, None).unwrap();
+        assert_eq!(
+            doc.on_scroll(0.0, 5.0, 5.0, 5.0, 5.0, 5.0),
+            Point::default()
+        );
+        let _ = doc.render(800.0);
+        let mut scroll = |dx, dy| {
+            let Point { x, y } = doc.on_scroll(dx, dy, 5.0, 5.0, 5.0, 5.0);
+            let offsets = ["#a", "#b", "#c", "#c p"].map(|selector| top(&doc, selector));
+            (x, y, offsets, doc.redraw_boxes())
+        };
+        let (a, b) = (area(0.0, 0.0, 800.0, 200.0), area(0.0, 0.0, 800.0, 150.0));
+        let c = area(0.0, 0.0, 100.0, 100.0);
+
+        assert_eq!(
+            scroll(0.0, 15.0),
+            (0.0, 15.0, [0.0, 0.0, 0.0, -15.0], vec![c])
+        );
+        assert_eq!(
+            scroll(0.0, 15.0),
+            (0.0, 5.0, [0.0, 0.0, 0.0, -20.0], vec![c])
+        );
+        let (_, y, offsets, boxes) = scroll(4.0, 15.0);
+        assert_eq!((y, offsets), (15.0, [0.0, 0.0, -15.0, -35.0]));
+        assert_eq!(boxes, [b, area(0.0, -15.0, 100.0, 100.0)]);
+        assert_eq!(scroll(0.0, 1e30).1, 15.0);
+        assert_eq!(
+            scroll(0.0, 1e30),
+            (0.0, 40.0, [0.0, -40.0, -70.0, -90.0], vec![a])
+        );
+        assert_eq!(
+            scroll(0.0, 1.0),
+            (0.0, 0.0, [0.0, -40.0, -70.0, -90.0], vec![])
+        );
+        for (dx, dy) in [(f32::NAN, f32::NAN), (f32::INFINITY, f32::NEG_INFINITY)] {
+            assert_eq!(
+                scroll(dx, dy),
+                (0.0, 0.0, [0.0, -40.0, -70.0, -90.0], vec![])
+            );
+        }
+        assert_eq!(scroll(0.0, -1e30).1, -20.0);
+    }
+
+    #[test]
+    fn test_scroll_offset_lifetime() {
+        let html =
+            format!("{PANES}<style>@media (max-width: 500px) {{ p {{ color: red }} }}</style>");
+        let mut container = TestContainer::new();
+        let media_width = container.media_width.clone();
+        let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+        let _ = doc.render(800.0);
+        let _ = doc.on_scroll(0.0, 15.0, 5.0, 5.0, 5.0, 5.0);
+        let _ = doc.render(700.0);
+        assert_eq!(top(&doc, "#c p"), -15.0);
+        doc.add_stylesheet("#c p { height: 110px !important }", None, None)
+            .unwrap();
+        let _ = doc.render(700.0);
+        assert_eq!(top(&doc, "#c p"), -10.0);
+        media_width.set(400.0);
+        assert!(doc.media_changed());
+        let _ = doc.render(700.0);
+        assert_eq!(top(&doc, "#c p"), 0.0);
+    }
+
+    #[test]
+    fn test_on_scroll_finds_the_element() {
+        let pane = |style: &str, content: &str| {
+            format!("<div style='width:100px;height:50px;overflow:auto;{style}'>{content}</div>")
+        };
+        let tall = "<p style='margin:0;height:90px'>x</p>";
+        let float = "<p style='margin:0;height:90px;width:90px;float:left'>x</p>";
+        let absolute = "<p style='margin:0;height:90px;width:90px;position:absolute'>x</p>";
+        let scrolls = |html: &str| {
+            let mut container = TestContainer::new();
+            let html = format!("<body style='margin:0'>{html}");
+            let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+            let _ = doc.render(800.0);
+            let y = doc.on_scroll(0.0, 30.0, 10.0, 30.0, 10.0, 30.0).y;
+            assert_eq!(doc.redraw_boxes().len(), usize::from(y != 0.0), "{html}");
+            assert!(y == 0.0 || top(&doc, "p") < 0.0, "{html}");
+            y != 0.0
+        };
+        for html in [
+            pane("", tall),
+            pane("", float),
+            pane("", absolute),
+            pane("float:left", tall),
+            pane("position:absolute", float),
+            pane("position:fixed", tall),
+            pane("display:flex", tall),
+            pane("display:inline-block", tall),
+            pane("overflow:scroll", tall),
+            format!(
+                "<b>x<i style='display:inline-block'>{}</i></b>",
+                pane("", tall)
+            ),
+            format!("<table cellspacing=0><tr><td>{}</table>", pane("", tall)),
+            format!(
+                "<table><tr><td><table><tr><td>{}</table></table>",
+                pane("", tall)
+            ),
+            format!("<div style='position:fixed'>{}</div>", pane("", tall)),
+        ] {
+            assert!(scrolls(&html), "{html}");
+        }
+        for html in [
+            pane("overflow:hidden", tall),
+            pane("overflow:visible", tall),
+            pane("", "x"),
+            pane("display:none", tall),
+            pane("margin-left:20px", tall),
+            format!("<table style='overflow:auto;border:9px solid'><caption style='caption-side:bottom'>x</caption><tr><td>{tall}</table>"),
+        ] {
+            assert!(!scrolls(&html), "{html}");
+        }
+    }
+
+    #[test]
+    fn test_redraw_boxes_of_hovered_link() {
+        let html = "<style>body{margin:0}a:hover{color:red}</style>\
+                    <div style='height:20px;overflow:auto'><p style='margin:0 0 0 8px;height:60px'>\
+                    <br><a href=x>link</a></p></div>";
+        let mut container = TestContainer::new();
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        let _ = doc.render(800.0);
+        let link = area(8.0, 0.0, 32.0, 20.0);
+        assert!(doc.redraw_boxes().is_empty());
+        assert!(!doc.on_mouse_over(10.0, 10.0, 10.0, 10.0));
+        assert!(doc.redraw_boxes().is_empty());
+        assert_eq!(doc.on_scroll(0.0, 20.0, 10.0, 10.0, 10.0, 10.0).y, 20.0);
+        assert!(doc.on_mouse_over(10.0, 10.0, 10.0, 10.0));
+        assert!(doc.redraw_boxes().contains(&link));
+        assert!(!doc.on_mouse_over(12.0, 10.0, 12.0, 10.0));
+        assert!(doc.redraw_boxes().is_empty());
+        assert!(doc.on_mouse_leave());
+        assert!(doc.redraw_boxes().contains(&link));
+        assert!(!doc.on_mouse_leave());
+        assert!(doc.redraw_boxes().is_empty());
+    }
+
+    #[test]
+    fn test_redraw_boxes_in_fixed_and_captioned() {
+        let link = "<a href=x>link</a>";
+        for (html, x, y) in [
+            (
+                format!("<div style='position:fixed;top:40px;left:16px'>{link}</div>"),
+                16.0,
+                40.0,
+            ),
+            (
+                format!("<table cellspacing=0><caption>x</caption><tr><td>{link}</table>"),
+                0.0,
+                20.0,
+            ),
+            (format!("<div style='display:flex'>{link}</div>"), 0.0, 0.0),
+        ] {
+            let mut container = TestContainer::new();
+            let html =
+                format!("<style>body{{margin:0}}td{{padding:0}}a:hover{{color:red}}</style>{html}");
+            let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+            for _ in 0..2 {
+                let _ = doc.render(800.0);
+            }
+            // The page is scrolled by 500 px, which only fixed elements don't follow.
+            let page = if html.contains("fixed") { 500.0 } else { 0.0 };
+            assert!(
+                doc.on_mouse_over(x + 2.0, y + page + 2.0, x + 2.0, y + 2.0),
+                "{html}"
+            );
+            assert!(
+                doc.redraw_boxes().contains(&area(x, y, 32.0, 20.0)),
+                "{:?} {html}",
+                doc.redraw_boxes()
+            );
+        }
+    }
+
+    #[test]
+    fn test_redraw_boxes_limit() {
+        let mut container = TestContainer::new();
+        let html = format!(
+            "<style>body{{margin:0}}p{{margin:0;height:20px}}body:hover p{{color:red}}</style>{}",
+            "<p>x</p>".repeat(3_000)
+        );
+        let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+        let _ = doc.render(800.0);
+        assert!(doc.on_mouse_over(5.0, 5.0, 5.0, 5.0));
+        let boxes = doc.redraw_boxes();
+        assert_eq!(boxes.len(), 1_000);
+        let last = boxes[999];
+        assert_eq!((last.y + last.height, last.width), (60_000.0, 800.0));
+        assert!(boxes[998].y + boxes[998].height >= last.y);
+    }
+
+    #[test]
+    fn test_scroll_without_a_root_box() {
+        let mut container = TestContainer::new();
+        let html = "<style>html{display:none}</style>x";
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        let _ = doc.render(800.0);
+        assert_eq!(
+            doc.on_scroll(1.0, 1.0, 5.0, 5.0, 5.0, 5.0),
+            Point::default()
+        );
+        assert!(!doc.on_mouse_over(5.0, 5.0, 5.0, 5.0));
+        assert!(doc.redraw_boxes().is_empty());
+        unsafe {
+            let null = std::ptr::null_mut();
+            sys::lh_document_on_scroll(null, 1.0, 1.0, 5.0, 5.0, 5.0, 5.0, std::ptr::null_mut());
+            sys::lh_document_on_scroll(doc.raw, 1.0, 1.0, 5.0, 5.0, 5.0, 5.0, std::ptr::null_mut());
+            sys::lh_document_get_redraw_boxes(null, Some(collect_box), std::ptr::null_mut());
+            sys::lh_document_get_redraw_boxes(doc.raw, None, std::ptr::null_mut());
+        }
     }
 
     #[test]

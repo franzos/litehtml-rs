@@ -1,0 +1,60 @@
+Rules matched generated `::before` and `::after` elements and the images in them, so
+`:first-child::after` or `img::before { content: url(a) }` created one inside the other
+until the stack overflowed. They also counted as children for `:first-child` and the like.
+Upstream master has most of it, but not `:not(p)::after`, `*::before::after` and images.
+
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 01edff7..5e6b4d5 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -293,6 +293,9 @@ void litehtml::html_tag::apply_stylesheet( const litehtml::css& stylesheet )
+ 		}
+ 	}
+ 
++	// The images of `content` are not elements of the page.
++	if(is_one_of(m_tag, __tag_before_, __tag_after_)) return;
++
+ 	for(auto& el : m_children)
+ 	{
+ 		if(el->css().get_display() != display_inline_text)
+@@ -630,6 +633,13 @@ int litehtml::html_tag::select(const css_element_selector& selector, bool apply_
+ 		return select_no_match;
+ 	}
+ 
++	// Other selectors only match real elements, or `:first-child::after` would match its own `::after`.
++	if(is_one_of(m_tag, __tag_before_, __tag_after_) &&
++	   !(selector.m_attrs.size() == 1 && selector.m_attrs[0].type == select_pseudo_element))
++	{
++		return select_no_match;
++	}
++
+ 	int res = select_match;
+ 
+ 	for(const auto& attr : selector.m_attrs)
+@@ -1386,7 +1396,7 @@ bool html_tag::is_nth_child(const element::ptr& el, int num, int off, bool of_ty
+ 	for(const auto& child : m_children)
+ 	{
+ 		if((num <= 0 && idx > off) || !select_budget::spend(sibling_cost)) return false;
+-		if(child->css().get_display() != display_inline_text)
++		if(child->css().get_display() != display_inline_text && !is_one_of(child->tag(), __tag_before_, __tag_after_))
+ 		{
+ 			if(!selector_list.empty()) select_scope::count();
+ 			if( (!of_type && selector_list.empty()) ||
+@@ -1421,7 +1431,7 @@ bool html_tag::is_nth_last_child(const element::ptr& el, int num, int off, bool
+ 	for(auto child = m_children.rbegin(); child != m_children.rend(); child++)
+ 	{
+ 		if((num <= 0 && idx > off) || !select_budget::spend(sibling_cost)) return false;
+-		if((*child)->css().get_display() != display_inline_text)
++		if((*child)->css().get_display() != display_inline_text && !is_one_of((*child)->tag(), __tag_before_, __tag_after_))
+ 		{
+ 			if(!selector_list.empty()) select_scope::count();
+ 			if( (!of_type && selector_list.empty()) ||
+@@ -1587,7 +1597,7 @@ bool litehtml::html_tag::is_only_child(const element::ptr& el, bool of_type) con
+ 	for(const auto& child : m_children)
+ 	{
+ 		if(!select_budget::spend(sibling_cost)) return false;
+-		if(child->css().get_display() != display_inline_text)
++		if(child->css().get_display() != display_inline_text && !is_one_of(child->tag(), __tag_before_, __tag_after_))
+ 		{
+ 			if( !of_type || (of_type && el->tag() == child->tag()) )
+ 			{

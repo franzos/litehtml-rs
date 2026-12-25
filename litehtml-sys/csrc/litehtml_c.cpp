@@ -9,6 +9,7 @@
 #include <litehtml.h>
 #include <litehtml/render_item.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -223,6 +224,7 @@ struct lh_document_internal
 {
     litehtml::document::ptr  doc;
     CDocumentContainer*      container;
+    litehtml::position::vector redraw_boxes;
 };
 
 /* --------------------------------------------------------------------------
@@ -1386,7 +1388,8 @@ int lh_document_on_mouse_over(lh_document_t* doc,
     try {
         if (!doc) return 0;
         auto* internal = reinterpret_cast<lh_document_internal*>(doc);
-        litehtml::position::vector redraw_boxes;
+        auto& redraw_boxes = internal->redraw_boxes;
+        redraw_boxes.clear();
         bool changed = internal->doc->on_mouse_over(x, y, client_x, client_y,
                                                      redraw_boxes);
         return changed ? 1 : 0;
@@ -1402,7 +1405,8 @@ int lh_document_on_lbutton_down(lh_document_t* doc,
     try {
         if (!doc) return 0;
         auto* internal = reinterpret_cast<lh_document_internal*>(doc);
-        litehtml::position::vector redraw_boxes;
+        auto& redraw_boxes = internal->redraw_boxes;
+        redraw_boxes.clear();
         bool changed = internal->doc->on_lbutton_down(x, y, client_x, client_y,
                                                        redraw_boxes);
         return changed ? 1 : 0;
@@ -1418,7 +1422,8 @@ int lh_document_on_lbutton_up(lh_document_t* doc,
     try {
         if (!doc) return 0;
         auto* internal = reinterpret_cast<lh_document_internal*>(doc);
-        litehtml::position::vector redraw_boxes;
+        auto& redraw_boxes = internal->redraw_boxes;
+        redraw_boxes.clear();
         bool changed = internal->doc->on_lbutton_up(x, y, client_x, client_y,
                                                      redraw_boxes);
         return changed ? 1 : 0;
@@ -1432,11 +1437,51 @@ int lh_document_on_mouse_leave(lh_document_t* doc)
     try {
         if (!doc) return 0;
         auto* internal = reinterpret_cast<lh_document_internal*>(doc);
-        litehtml::position::vector redraw_boxes;
+        auto& redraw_boxes = internal->redraw_boxes;
+        redraw_boxes.clear();
         bool changed = internal->doc->on_mouse_leave(redraw_boxes);
         return changed ? 1 : 0;
     } catch (...) {
         return 0;
+    }
+}
+
+void lh_document_on_scroll(lh_document_t* doc,
+                           float dx, float dy,
+                           float x, float y,
+                           float client_x, float client_y,
+                           lh_point_t* moved)
+{
+    if (moved) *moved = {0, 0};
+    try {
+        if (!doc) return;
+        auto* internal = reinterpret_cast<lh_document_internal*>(doc);
+        internal->redraw_boxes.clear();
+        if (!internal->doc->root_render()) return;
+        // NaN would stay in the offset.
+        if (!std::isfinite(dx)) dx = 0;
+        if (!std::isfinite(dy)) dy = 0;
+        for (const auto& scrolled : internal->doc->on_scroll(dx, dy, x, y, client_x, client_y)) {
+            internal->redraw_boxes.push_back(scrolled.scroll_box);
+            if (!moved) continue;
+            moved->x += scrolled.dx;
+            moved->y += scrolled.dy;
+        }
+    } catch (...) {
+    }
+}
+
+void lh_document_get_redraw_boxes(const lh_document_t* doc,
+                                  lh_inline_box_callback cb, void* ctx)
+{
+    try {
+        if (!doc || !cb) return;
+        const auto* internal = reinterpret_cast<const lh_document_internal*>(doc);
+        for (const auto& box : internal->redraw_boxes) {
+            lh_position_t pos = to_c(box);
+            cb(&pos, ctx);
+        }
+    } catch (...) {
     }
 }
 

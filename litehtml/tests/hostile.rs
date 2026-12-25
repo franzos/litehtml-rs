@@ -4,7 +4,7 @@
 //! `HOSTILE_NO_LIMIT=1` is for AddressSanitizer: no memory cap, no time limits.
 //! `HOSTILE_CASE=<name> <test binary>` runs one case in the current process, for a debugger.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::process::{Command, ExitCode, Stdio};
 use std::rc::Rc;
@@ -20,7 +20,7 @@ use litehtml::{
     FontMetrics, MediaFeatures, Position,
 };
 
-/// On Linux a child gets 30 s of CPU time, which other load on the machine barely changes.
+/// On Linux a child gets 60 s of CPU time. Alone, a case needs up to 15 s, but more next to other cases.
 const DEADLINE: Duration = Duration::from_secs(if cfg!(target_os = "linux") { 120 } else { 60 });
 const STDERR_LINES: usize = 40;
 
@@ -403,6 +403,166 @@ const CASES: &[(&str, fn())] = &[
         assert!(matches(&nth("p"), &paragraphs));
         assert!(!matches(&nth("x"), &paragraphs));
     }),
+    ("select-position", || {
+        let html = "<p><a></a>x <b></b>x <i></i>";
+        for selector in [
+            "a:nth-child(1)",
+            "b:nth-child(2)",
+            "b:nth-child(-n+2)",
+            "b:nth-last-child(2)",
+            "a:nth-last-child(n+3)",
+            "i:last-child",
+            "a+b+i",
+            "a~i",
+        ] {
+            assert!(matches(selector, html), "{selector}");
+        }
+        for selector in [
+            "i:nth-child(2)",
+            "i:nth-child(-n+2)",
+            "a:nth-child(-n)",
+            "a:nth-last-child(2)",
+            "b:last-child",
+            "a+i",
+            "b+a",
+            "i~a",
+        ] {
+            assert!(!matches(selector, html), "{selector}");
+        }
+    }),
+    ("select-tag-list", || selects("x,", PARAGRAPH)),
+    ("select-ancestor-list", || selects("x p,", PARAGRAPH)),
+    ("select-attribute-list", || selects("p[x],", PARAGRAPH)),
+    ("select-not-list", || selects(":not(x p) i p,", PARAGRAPH)),
+    ("select-nth-2", || selects("p:nth-child(2)", PARAGRAPH)),
+    ("select-nth-odd", || selects("p:nth-child(2n+1)", PARAGRAPH)),
+    ("select-nth-last-odd", || {
+        selects("p:nth-last-child(2n+1)", PARAGRAPH)
+    }),
+    ("select-adjacent", || selects("a+p", PARAGRAPH)),
+    ("select-general", || selects("a~p", PARAGRAPH)),
+    ("select-value", || {
+        selects("p[x~=a],", &format!("<p x='{}'>", "b ".repeat(250_000)))
+    }),
+    ("select-value-overlap", || {
+        let value = "a".repeat(500_000);
+        selects("p[x*=aaaaaaaaab],", &format!("<p x='{value}'>"))
+    }),
+    ("select-classes", || {
+        let classes: String = (0..70_000).map(|i| format!("a{i} ")).collect();
+        selects("p.x,", &format!("<p class='{classes}'>"))
+    }),
+    ("select-counter", || {
+        styles("p{counter-increment:a}", &PARAGRAPH.repeat(160_000));
+        styles("p::before{content:counter(a)}", &PARAGRAPH.repeat(160_000));
+    }),
+    ("select-counters", || {
+        let content = "counters(a,'')".repeat(30);
+        let rules = format!("b::before{{content:{content}}}").repeat(1_000);
+        let html = nested("<div>", 500) + &"<b></b>".repeat(10_000);
+        styles(&rules, &html);
+    }),
+    ("select-counter-names", || {
+        let names: String = (0..35_000).map(|i| format!("a{i} ")).collect();
+        let rules = "p{color:red}".repeat(20_000);
+        for property in ["increment", "reset"] {
+            let css = format!("p{{counter-{property}:{names}}}{rules}");
+            styles(&css, &PARAGRAPH.repeat(100));
+        }
+    }),
+    ("select-counter-value", || {
+        let html = "<ol><li>x</li><li><p>x</p></li><li>x</li></ol><b>x</b>";
+        let css = "ol{counter-reset:a 3}li{counter-increment:a 2}li::before{content:counter(a)}\
+                   p{counter-reset:a}p::before{content:counters(a,'.')}b::before{content:counter(b)}";
+        let mut container = ImportLoop::default();
+        let html = format!("<style>{css}</style>{html}");
+        let doc = Document::from_html(&html, &mut container, None, None).unwrap();
+        assert_eq!(doc.root().unwrap().get_text(), "5x77.0x9x0x");
+    }),
+    ("select-content-none", || {
+        let rules = "body::before{content:'x'}body::before{content:none}";
+        styles(&rules.repeat(20_000), &PARAGRAPH.repeat(160_000));
+    }),
+    ("select-content", || {
+        let rule = format!("p::before{{content:'{}'}}", "x ".repeat(50));
+        styles(&rule.repeat(4_000), &PARAGRAPH.repeat(160_000));
+    }),
+    ("select-gave-up", || {
+        // `:not()` must not turn a selector that ran out of steps into a match.
+        let html = PARAGRAPH.repeat(100_000) + "</p><i>";
+        assert!(!matches(
+            "i:not(:nth-child(n+3 of :nth-child(n of *)))",
+            &html
+        ));
+    }),
+    ("select-restyle", select_restyle),
+    ("select-fragment", select_fragment),
+    ("generated-pseudo-class", || {
+        for class in [
+            "first-child",
+            "last-child",
+            "only-of-type",
+            "nth-child(n)",
+            "nth-last-child(1)",
+            "not(p)",
+            "is(:first-child)",
+        ] {
+            generated(&format!(":{class}::before"), "'x'");
+            generated(&format!(":{class}::after"), "'x'");
+        }
+    }),
+    ("generated-twice", || generated("*::before::after", "'x'")),
+    ("generated-image", || {
+        generated("img::before", "url(a)");
+        generated(":first-child::after", "url(a)");
+    }),
+    ("generated-user-style", || {
+        let mut container = ImportLoop::default();
+        let user = Some(":first-child::after{content:'x'}");
+        let mut doc = Document::from_html("<p>", &mut container, None, user).unwrap();
+        append(&mut doc, "p", "<b></b>", false);
+        assert_eq!(doc.root().unwrap().get_text(), "xxx");
+    }),
+    ("generated-not-counted", || {
+        let mut container = ImportLoop::default();
+        let html = "<style>div::before,div::after{content:'x'}p{font-size:9px}\
+                    p:first-child:last-child:only-child:nth-child(1){font-size:50px}</style><div><p>";
+        let doc = Document::from_html(html, &mut container, None, None).unwrap();
+        assert_eq!(font_size(&doc, "p"), 50.0);
+    }),
+    ("list-long", || {
+        renders(&format!("<ol>{}</ol>", "<li>".repeat(125_000)))
+    }),
+    ("list-numbers", list_numbers),
+    ("table-parts-mixed", || {
+        for part in ["table-cell", "table-row", "table-row-group"] {
+            let style = format!("<style>b{{display:{part}}}</style>");
+            renders(&(style + &"<b></b><i></i>x".repeat(33_000)));
+        }
+    }),
+    ("append-after-table", || {
+        let mut container = PixbufContainer::new(400, 300);
+        let html = "<p></p><b><div style='display:inline-table'><i style='display:block'></i>\
+                    <div style='display:table-row'><div></div></div></div></b>";
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        append(&mut doc, "p", "x", false);
+        let _ = doc.render(400.0);
+    }),
+    ("floats", floats),
+    ("layers", || {
+        // Hit tests and drawing go through all elements once per z-index.
+        let layers =
+            (0..40_000).map(|z| format!("<p style='position:relative;height:9px;z-index:{z}'>x"));
+        let pane = "<div style='overflow:auto;height:50px'>";
+        let html = pane.to_string() + &layers.collect::<String>();
+        let mut container = ImportLoop::default();
+        let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+        let _ = doc.render(400.0);
+        assert_eq!(doc.on_scroll(0.0, 9.0, 9.0, 9.0, 9.0, 9.0).y, 9.0);
+        doc.on_mouse_over(9.0, 9.0, 9.0, 9.0);
+        doc.draw(DrawContext::default(), 0.0, 0.0, None);
+    }),
+    ("append-flex", append_flex),
     ("var-doubling", || {
         let vars = doubling_vars(30);
         renders(&format!(
@@ -492,6 +652,15 @@ const CASES: &[(&str, fn())] = &[
             nested("<div>", 500)
         ));
         assert!(peak_memory_mb() < 500, "{} MB", peak_memory_mb());
+    }),
+    ("content-counter", || {
+        let css = format!("div::after{{content:{}}}", "counter(a)".repeat(50_000));
+        let html = format!("<div>{}</div>", "a ".repeat(250_000));
+        // After the content, no units are left for another rule.
+        styles(
+            &format!("div:hover{{color:red}}div{{padding:9px}}{css}"),
+            &html,
+        );
     }),
     ("content-attr", || {
         for value in ["x".repeat(70_000), "x ".repeat(7_000)] {
@@ -584,7 +753,7 @@ const CASES: &[(&str, fn())] = &[
 
 /// Every sheet imports itself twice, so the imports both nest and fan out.
 #[derive(Default)]
-struct ImportLoop(Cell<usize>, Rc<Cell<f32>>);
+struct ImportLoop(Cell<usize>, Rc<Cell<f32>>, Rc<RefCell<String>>);
 
 impl DocumentContainer for ImportLoop {
     fn create_font(&mut self, _: &FontDescription) -> (FontHandle, FontMetrics) {
@@ -594,7 +763,11 @@ impl DocumentContainer for ImportLoop {
     fn text_width(&self, text: &str, _: FontHandle) -> f32 {
         text.len() as f32
     }
-    fn draw_text(&mut self, _: DrawContext, _: &str, _: FontHandle, _: Color, _: Position) {}
+    fn draw_text(&mut self, _: DrawContext, text: &str, _: FontHandle, _: Color, _: Position) {
+        if text.ends_with('.') {
+            self.2.borrow_mut().push_str(text);
+        }
+    }
     fn get_viewport(&self) -> Position {
         Position::default()
     }
@@ -626,6 +799,111 @@ fn matches(selector: &str, html: &str) -> bool {
     let doc = Document::from_html(html, &mut container, None, None).unwrap();
     let root = doc.root().unwrap();
     root.select_one(selector).is_some()
+}
+
+const PARAGRAPH: &str = "<p>";
+
+/// The user style still applies after `css`.
+fn styles(css: &str, html: &str) {
+    let html = format!("<style>{css}</style>{html}<i>x");
+    let mut container = ImportLoop::default();
+    let user = Some("i{font-size:50px}");
+    let mut doc = Document::from_html(&html, &mut container, None, user).unwrap();
+    assert_eq!(font_size(&doc, "i"), 50.0);
+    if css.contains(":hover") {
+        let _ = doc.render(400.0);
+        assert!(doc.on_mouse_over(9.0, 9.0, 9.0, 9.0));
+    }
+}
+
+/// 500 KB of `selector`, if it ends in a comma, on 500 KB of `tag`. The user style still applies,
+/// also after a mouse event.
+fn selects(selector: &str, tag: &str) {
+    let count = |unit: &str| (500_000 / unit.len()).max(1);
+    let selectors = match selector.ends_with(',') {
+        true => selector.repeat(count(selector)) + "x",
+        false => selector.to_string(),
+    };
+    let html = format!(
+        "<style>p:hover,{selectors}{{color:red}}</style>{}<i>x",
+        tag.repeat(count(tag))
+    );
+    let mut container = ImportLoop::default();
+    let user = Some("i{font-size:50px}");
+    let mut doc = Document::from_html(&html, &mut container, None, user).unwrap();
+    assert_eq!(font_size(&doc, "i"), 50.0);
+    let _ = doc.render(400.0);
+    doc.on_mouse_over(1.0, 1.0, 1.0, 1.0);
+    assert_eq!(font_size(&doc, "i"), 50.0);
+}
+
+/// Generated elements and the images in them don't get generated elements of their own.
+fn generated(selector: &str, content: &str) {
+    render(&format!(
+        "<style>{selector}{{content:{content}}}{selector}{{color:red}}</style><p></p><img src=a>x"
+    ));
+}
+
+fn font_size(doc: &Document, selector: &str) -> f32 {
+    let root = doc.root().unwrap();
+    root.select_one(selector).unwrap().font_size()
+}
+
+/// Enough siblings to use up the steps of a mouse event, but not those of a stylesheet.
+fn select_restyle() {
+    let mut container = ImportLoop::default();
+    let width = container.1.clone();
+    let html = format!(
+        "<style>body,p{{margin:0}}p:nth-child(n){{height:20px}}i{{font-size:40px}}\
+         body:hover{{font-size:30px}}@media (max-width:100px){{i{{color:red}}}}</style>\
+         {}<i>x</i><b>x",
+        "<p>x</p>".repeat(15_000)
+    );
+    let user = Some("b{font-size:50px}");
+    let mut doc = Document::from_html(&html, &mut container, None, user).unwrap();
+    let _ = doc.render(400.0);
+    let height = doc.height();
+    assert!(doc.on_mouse_over(1.0, 20.0, 1.0, 20.0));
+    let _ = doc.render(400.0);
+    assert_eq!(doc.height(), height);
+    assert_eq!(font_size(&doc, "body"), 30.0);
+    assert_eq!(font_size(&doc, "i"), 40.0);
+    assert_eq!(font_size(&doc, "b"), 50.0);
+
+    width.set(200.0);
+    assert!(doc.media_changed());
+    assert_eq!(font_size(&doc, "i"), 40.0);
+    assert_eq!(font_size(&doc, "b"), 50.0);
+}
+
+fn select_fragment() {
+    let mut container = ImportLoop::default();
+    let html = format!("<style>{}y{{color:red}}</style><div>", "x,".repeat(250_000));
+    let user = Some("i{font-size:50px}");
+    let mut doc = Document::from_html(&html, &mut container, None, user).unwrap();
+    let fragment = format!("{}<h1></h1><i>x", "<p>".repeat(160_000));
+    append(&mut doc, "div", &fragment, false);
+    assert_eq!(font_size(&doc, "h1"), 32.0);
+    assert_eq!(font_size(&doc, "i"), 50.0);
+
+    // The default stylesheet looks at this value for every cell.
+    let border = "0".repeat(250_000);
+    let table = format!("<table border='{border}'><tr>{}", "<td>".repeat(36_000));
+    append(&mut doc, "div", &format!("{table}</table><i>x"), true);
+    assert_eq!(font_size(&doc, "i"), 50.0);
+}
+
+fn list_numbers() {
+    let mut container = ImportLoop::default();
+    let markers = container.2.clone();
+    let html = "<ol start=3><li>x<li>x<ol><li>x<li>x</ol><p>x</p><li style='display:none'>x\
+                <li style='list-style-type:disc'>x<li>x<li style='visibility:hidden'>x<li>x</ol>\
+                <ol start=2147483647><li>x</ol>";
+    let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+    append(&mut doc, "ol", "<li>x<b>x</b><li>x", false);
+    let _ = doc.render(400.0);
+    doc.draw(DrawContext::default(), 0.0, 0.0, None);
+    assert_eq!(*markers.borrow(), "3.4.1.2.6.8.9.10.2147483647.");
 }
 
 /// Every variable has twice the tokens of the one before.
@@ -765,6 +1043,66 @@ fn budget_blank(open: &str, close: &str) {
 
 fn is_blank(pixels: &[u8]) -> bool {
     pixels.iter().all(|p| *p == 0)
+}
+
+/// Every float looks for its place among the ones before it.
+fn floats() {
+    for (css, after) in [
+        (
+            "",
+            "<div style='overflow:hidden;background:#010203'>x</div>",
+        ),
+        (
+            "clear:left",
+            "x <img src=a style='border:9px solid #010203'>",
+        ),
+        (
+            "width:60%",
+            "<table style='background:#010203'><tr><td>x</table>",
+        ),
+    ] {
+        let style = format!("p{{float:left;margin:0;width:3px;height:3px;background:red;{css}}}");
+        let floats = "<p></p>".repeat(70_000);
+        let html = format!("<style>{style}</style>{floats}{after}");
+        let mut container = PixbufContainer::new(400, 300);
+        let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+        for width in [300.0, 400.0] {
+            let _ = doc.render(width);
+        }
+        doc.draw(DrawContext::default(), 0.0, 0.0, None);
+        drop(doc);
+        let painted = |color| container.pixels().chunks(4).any(|p| p == color);
+        assert!(painted([255, 0, 0, 255]), "{css}");
+        // What comes after the last float with a place is left out.
+        assert!(!painted([1, 2, 3, 255]), "{css}");
+    }
+}
+
+/// A flex container only expects boxes that are blocks.
+fn append_flex() {
+    for display in ["flex", "inline-flex"] {
+        for fragment in [
+            "x y",
+            "<b>x</b> <i style='float:left'>y</i>",
+            "<b>x<p>y</p></b>",
+            "<br><img src=a>",
+            "<i style='display:table-cell'>x</i><tr>y",
+            "<i style='position:absolute'>x</i>",
+            "<i style='display:flex'>x</i>",
+        ] {
+            let html =
+                format!("<style>*:hover{{color:red}}</style><div style='display:{display}'>x");
+            let mut container = PixbufContainer::new(400, 300);
+            let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+            for replace in [false, false, true] {
+                append(&mut doc, "div", fragment, replace);
+                let _ = doc.render(400.0);
+                doc.on_mouse_over(3.0, 3.0, 3.0, 3.0);
+                doc.on_scroll(1.0, 1.0, 3.0, 3.0, 3.0, 3.0);
+                doc.draw(DrawContext::default(), 0.0, 0.0, None);
+            }
+        }
+    }
 }
 
 /// A fragment counts from the level of its parent.
@@ -1094,7 +1432,7 @@ fn run_child(name: &str) -> Result<(), String> {
     let mut command = if cfg!(target_os = "linux") && !no_limit {
         let mut sh = Command::new("sh");
         sh.arg("-c")
-            .arg("ulimit -v 4000000 && ulimit -S -t 30 && ulimit -c 0 && exec \"$0\"")
+            .arg("ulimit -v 4000000 && ulimit -S -t 60 && ulimit -c 0 && exec \"$0\"")
             .arg(exe);
         sh
     } else {

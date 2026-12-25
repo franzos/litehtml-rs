@@ -434,6 +434,19 @@ int lh_document_on_lbutton_up(lh_document_t* doc,
                                float client_x, float client_y);
 
 int lh_document_on_mouse_leave(lh_document_t* doc);
+
+/* Scroll the innermost elements with `overflow: auto` or `scroll` under the pointer.
+   moved gets the distance per axis, 0 if nothing moved. */
+void lh_document_on_scroll(lh_document_t* doc,
+                           float dx, float dy,
+                           float x, float y,
+                           float client_x, float client_y,
+                           lh_point_t* moved);
+
+/* Get the boxes the last mouse or scroll event changed, in document coordinates. */
+void lh_document_get_redraw_boxes(const lh_document_t* doc,
+                                  lh_inline_box_callback cb, void* ctx);
+
 int lh_document_media_changed(lh_document_t* doc);
 
 #ifdef __cplusplus

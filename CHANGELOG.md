@@ -1,3 +1,25 @@
+## [0.2.8] - 2026-12-25
+
+### Added
+- `Document::on_scroll` scrolls elements with `overflow: auto` or `overflow: scroll`
+- `Document::redraw_boxes` returns the areas that the last mouse or scroll event changed
+- `PixbufContainer::set_paint_area` paints a part of the document
+- Limits for selector matching, floats and `z-index` values, see the README
+
+### Changed
+- `::before` and `::after` elements don't count as children for `:first-child` and similar selectors
+- Tables with `overflow: hidden` clip their rows to rounded corners
+- Elements past the first 500 different `z-index` values of a stacking context aren't drawn
+
+### Fixed
+- Hostile selectors, counters, lists, tables and floats froze the process
+- Endless `::before` and `::after` elements overflowed the stack
+- Crash when content is appended to a page with certain tables
+- `*::before` and `*::after` styles, and attributes such as `bgcolor`, `width` and `<font color>`, got lost after a hover or a media change
+- `Element::placement` was empty for flex containers and wrong in tables with a caption
+- A top caption as high as the table's top border overlapped the rows
+- `PixbufContainer` kept its clip mask after `resize`
+
 ## [0.2.7] - 2026-12-24
 
 ### Added

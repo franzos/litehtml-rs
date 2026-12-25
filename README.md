@@ -91,7 +91,7 @@ cargo run --example browse --features pixbuf -p litehtml -- https://example.com 
 cargo run --example browse --features pixbuf -p litehtml -- https://example.com 1920 --height 1080 --fullscreen
 ```
 
-Uses `ureq` for HTTP and `url` for URL resolution. The example wraps `PixbufContainer` with a `BrowseContainer` that overrides `import_css` to fetch external stylesheets, `set_base_url` to track `<base>` tag changes, and `load_image` to capture the baseurl context for correct resolution. CSS and image URLs are resolved against their source context (e.g. a stylesheet's URL), not just the page URL. A browser User-Agent is sent to avoid being served degraded content. Images are fetched between render passes until layout stabilizes.
+Uses `ureq` for HTTP and `url` for URL resolution. The example wraps `PixbufContainer` with a `BrowseContainer` that overrides `import_css` to fetch external stylesheets, `set_base_url` to track `<base>` tag changes, and the image methods to store images by their full URL. CSS and image URLs are resolved against their source context (e.g. a stylesheet's URL), not just the page URL. A browser User-Agent is sent to avoid being served degraded content. Images are fetched between render passes until layout stabilizes.
 
 
 ## HTML preprocessing
@@ -130,7 +130,7 @@ When building on `PixbufContainer`, there are a few things litehtml expects you 
 
 ### Untrusted input
 
-Parsing, styles, layout and drawing have fixed limits, so that a small hostile page can't take the process down or keep it busy for minutes. Past a limit, the rest of the content is left out:
+Parsing, styles, layout and drawing have fixed limits, so that a small hostile page can't take the process down or keep it busy for minutes. Past a limit, the rest of the content is left out. Past a selector limit, the remaining elements keep the styles they already have:
 
 | What | Limit |
 |------|-------|
@@ -138,7 +138,10 @@ Parsing, styles, layout and drawing have fixed limits, so that a small hostile p
 | Parsed nodes | 1 million |
 | Table cells per document | 1 million |
 | Stylesheet imports per document | 256 |
-| Layout steps per `render()` | 10 million |
+| Selector matching steps per stylesheet | 1.1 billion |
+| Selector matching steps per mouse event | 160 million |
+| Layout and float placement steps per `render()` | 10 million |
+| Different `z-index` values per stacking context | 500 |
 | Font size | 2000 px |
 | Image | 16,384 px per side, 256 MiB decoded |
 | All images in a `PixbufContainer` | 512 MiB decoded |
@@ -185,21 +188,25 @@ fn import_css(&self, url: &str, baseurl: &str) -> (String, Option<String>) {
 
 litehtml discovers images while parsing and notifies you via `load_image()`. The default `PixbufContainer` queues these URLs internally.
 
-The `baseurl` parameter matters here too -- images referenced in external stylesheets (e.g. `background: url(...)`) should resolve against that stylesheet's URL, not the page URL. Capture the baseurl in `load_image` and use it when fetching.
+The `baseurl` parameter matters here too -- images referenced in external stylesheets (e.g. `background: url(...)`) should resolve against that stylesheet's URL, not the page URL. `PixbufContainer` stores images by their `src` alone, so `url(bg.png)` in two stylesheets shows the same picture. Pass it the full URL in all three image methods:
 
 ```rust
 fn load_image(&mut self, src: &str, baseurl: &str, redraw_on_ready: bool) {
-    self.image_baseurls.insert(src.to_string(), baseurl.to_string());
-    self.inner.load_image(src, baseurl, redraw_on_ready);
+    let url = self.resolve_against(src, baseurl);
+    self.inner.load_image(&url, "", redraw_on_ready);
+}
+fn get_image_size(&self, src: &str, baseurl: &str) -> Size {
+    self.inner.get_image_size(&self.resolve_against(src, baseurl), "")
+}
+fn draw_image(&mut self, hdc: DrawContext, layer: &BackgroundLayer, src: &str, baseurl: &str) {
+    let url = self.resolve_against(src, baseurl);
+    self.inner.draw_image(hdc, layer, &url, "");
 }
 
 // After each render() pass, drain and fetch pending images
-let pending = container.take_pending_images();
-for (src, _redraw_on_ready) in &pending {
-    let baseurl = image_baseurls.get(&src).unwrap_or_default();
-    let url = resolve_against(src, baseurl);
+for (url, _redraw_on_ready) in container.inner.take_pending_images() {
     if let Some(data) = fetch_bytes(&url) {
-        container.load_image_data(src, &data);
+        container.inner.load_image_data(&url, &data);
     }
 }
 // Re-render to incorporate image sizes into layout
@@ -218,6 +225,50 @@ Track the page's base URL via `set_base_url` (called when a `<base>` tag is enco
 ### Anchor clicks
 
 After calling `doc.on_lbutton_up()`, check `container.take_anchor_click()`. If it returns a URL, resolve it against the base URL and navigate. For same-page anchors (fragment-only URLs like `#section`), use `doc.root().select_one()` to find the target element and scroll to its position.
+
+### Scrolling and partial repaint
+
+`doc.on_scroll()` scrolls the element with `overflow: auto` or `overflow: scroll` at the pointer. It returns the distance moved. If that's 0, scroll the page, which litehtml leaves to you.
+
+After `on_scroll()` and every mouse event, `doc.redraw_boxes()` returns the areas that changed, for example the link that got a `:hover` style. `set_paint_area()` limits `PixbufContainer` to a part of the document, so a hover doesn't need a full draw:
+
+```rust
+use std::cell::RefCell;
+
+use litehtml::pixbuf::PixbufContainer;
+use litehtml::{Document, DrawContext, Position};
+
+/// Paints the rows that the last event changed. Returns the first one, in physical pixels.
+fn repaint(doc: &mut Document, pixbuf: &RefCell<PixbufContainer>) -> Option<u32> {
+    let boxes = doc.redraw_boxes();
+    let top = boxes.iter().map(|b| b.y).reduce(f32::min)? - 1.0;
+    let bottom = boxes.iter().map(|b| b.y + b.height).reduce(f32::max)? + 1.0;
+
+    let mut pixels = pixbuf.borrow_mut();
+    let scale = pixels.scale_factor();
+    let first = (top.max(0.0) * scale).floor();
+    let rows = (bottom * scale).ceil() - first;
+    pixels.set_paint_area(0, first as u32, u32::MAX, rows as u32);
+
+    // Larger than the area, because letters can stick out of their boxes.
+    let y = (first / scale).floor() - 20.0;
+    let clip = Position {
+        x: 0.0,
+        y,
+        width: (pixels.width() as f32 / scale).ceil(),
+        height: (bottom + 20.0).ceil() - y,
+    };
+    drop(pixels);
+    doc.draw(DrawContext::default(), 0.0, 0.0, Some(clip));
+    Some(first as u32)
+}
+```
+
+Then replace these rows of your image with `pixels()`. Whole rows, because list markers and long words are drawn next to the boxes.
+
+A `Document` borrows its container, so this needs one that shares its `PixbufContainer`: a type with an `Rc<RefCell<PixbufContainer>>` that passes on every method of `DocumentContainer`.
+
+The scroll offsets and hover styles belong to the `Document`. They survive another `render()`, but not a new `from_html()`. The layout doesn't change until the next `render()`.
 
 ### Pixel data
 

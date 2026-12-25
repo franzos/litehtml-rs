@@ -1,0 +1,172 @@
+For scrolling and redraw boxes. Upstream master only has the flex part.
+- A float inside a scroll area was taken for the element to scroll.
+- Scroll areas in table cells and inline elements had no size, so they didn't scroll. Tables did,
+  although their cells are drawn without the offset.
+- Flex containers had no redraw boxes and no placement.
+- Elements in tables with a caption were off by its height, and further with every render().
+- find_styles_changes() stops at 1000 boxes.
+- Hit tests and drawing go through all elements once per z-index, so there is a limit of 500.
+
+diff --git a/src/element.cpp b/src/element.cpp
+index 8c2b140..b7db61d 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -235,6 +235,24 @@ void element::clear_renders()
+ 	}
+ }
+ 
++static const size_t max_redraw_boxes = 1000;
++
++// Past the limit, the last box grows instead.
++static void add_redraw_box(position::vector& redraw_boxes, const position& box)
++{
++	if(redraw_boxes.size() < max_redraw_boxes)
++	{
++		redraw_boxes.push_back(box);
++		return;
++	}
++	auto& last = redraw_boxes.back();
++	const pixel_t right = std::max(last.right(), box.right());
++	const pixel_t bottom = std::max(last.bottom(), box.bottom());
++	last.move_to(std::min(last.x, box.x), std::min(last.y, box.y));
++	last.width = right - last.x;
++	last.height = bottom - last.y;
++}
++
+ bool element::find_styles_changes( position::vector& redraw_boxes)
+ {
+ 	if(css().get_display() == display_inline_text)
+@@ -258,7 +276,7 @@ bool element::find_styles_changes( position::vector& redraw_boxes)
+ 						ri->get_rendering_boxes(boxes);
+ 						for (auto &box: boxes)
+ 						{
+-							redraw_boxes.push_back(box);
++							add_redraw_box(redraw_boxes, box);
+ 						}
+ 					}
+ 				}
+@@ -445,22 +463,25 @@ void litehtml::element::reset_counter(const string_id& counter_name_id, const in
+ 
+ pixel_t litehtml::element::v_scroll(pixel_t dy) const
+ {
+-	if(m_renders.empty())
+-		return 0;
+-	auto ri_el = m_renders.front().lock();
+-	if(!ri_el)
+-		return 0;
+-	return ri_el->v_scroll(dy);
++	// The first item can be gone, init() replaces items.
++	for(const auto& weak_ri : m_renders)
++	{
++		auto ri = weak_ri.lock();
++		if(ri && ri->is_v_scrollable(dy))
++			return ri->v_scroll(dy);
++	}
++	return 0;
+ }
+ 
+ pixel_t litehtml::element::h_scroll(pixel_t dx) const
+ {
+-	if(m_renders.empty())
+-		return 0;
+-	auto ri_el = m_renders.front().lock();
+-	if(!ri_el)
+-		return 0;
+-	return ri_el->h_scroll(dx);
++	for(const auto& weak_ri : m_renders)
++	{
++		auto ri = weak_ri.lock();
++		if(ri && ri->is_h_scrollable(dx))
++			return ri->h_scroll(dx);
++	}
++	return 0;
+ }
+ 
+ void litehtml::element::run_on_renderers(const std::function<bool(const std::shared_ptr<render_item>&)>& func)
+diff --git a/src/render_flex.cpp b/src/render_flex.cpp
+index a860ed8..68fc92d 100644
+--- a/src/render_flex.cpp
++++ b/src/render_flex.cpp
+@@ -381,6 +381,7 @@ std::shared_ptr<litehtml::render_item> litehtml::render_item_flex::init()
+     }
+     convert_inlines();
+     children() = new_children;
++    src_el()->add_render(shared_from_this());
+ 
+     return shared_from_this();
+ }
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 3ca778f..ba48a2a 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -724,7 +724,10 @@ void litehtml::render_item::calc_document_size(litehtml::size& sz, pixel_t x /*=
+ 				sz.height = std::max(sz.height, y + bottom());
+ 			}
+ 
+-			if(is_one_of(src_el()->css().get_overflow(), overflow_scroll, overflow_auto))
++			// Tables draw their cells without the scroll offsets of the table and its row groups.
++			if(is_one_of(src_el()->css().get_overflow(), overflow_scroll, overflow_auto) &&
++			   !is_one_of(src_el()->css().get_display(), display_table, display_inline_table, display_table_row_group,
++						  display_table_header_group, display_table_footer_group))
+ 			{
+ 				size child_size;
+ 				for(const auto& el : m_children)
+@@ -767,9 +770,18 @@ void litehtml::render_item::calc_document_size(litehtml::size& sz, pixel_t x /*=
+ 			sz.width  = std::max(sz.width, x + box.x + box.width);
+ 			sz.height = std::max(sz.height, y + box.y + box.height);
+ 		}
++		// For the scroll areas inside.
++		size child_size;
++		for(const auto& el : m_children)
++		{
++			el->calc_document_size(child_size, 0, 0);
++		}
+ 	}
+ }
+ 
++// Every z-index in use takes a pass over all elements.
++static const size_t max_layers = 500;
++
+ void litehtml::render_item::draw_stacking_context( uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, bool with_positioned )
+ {
+     if(!is_visible()) return;
+@@ -780,6 +792,7 @@ void litehtml::render_item::draw_stacking_context( uint_ptr hdc, pixel_t x, pixe
+         for(const auto& idx : m_positioned)
+         {
+             z_indexes[idx->src_el()->css().get_z_index()];
++            if(z_indexes.size() == max_layers) break;
+         }
+ 
+         for(const auto& idx : z_indexes)
+@@ -998,7 +1011,10 @@ std::shared_ptr<litehtml::element>  litehtml::render_item::get_child_by_point(pi
+ 
+                         if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
+                         {
+-                            ret = el->src_el();
++							if (!check || check(el))
++							{
++								ret = el->src_el();
++							}
+                         }
+                         process = false;
+                     }
+@@ -1091,6 +1107,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(p
+     for(const auto& i : m_positioned)
+     {
+         z_indexes[i->src_el()->css().get_z_index()];
++        if(z_indexes.size() == max_layers) break;
+     }
+ 
+     for(auto iter = z_indexes.rbegin(); iter != z_indexes.rend(); ++iter)
+diff --git a/src/render_table.cpp b/src/render_table.cpp
+index 9de2f55..7378338 100644
+--- a/src/render_table.cpp
++++ b/src/render_table.cpp
+@@ -360,7 +360,6 @@ litehtml::rendered_width litehtml::render_item_table::_render(pixel_t x, pixel_t
+         // Move table cells to the bottom side
+         for (int row = 0; row < m_grid->rows_count(); row++)
+         {
+-            m_grid->row(row).el_row->pos().y += top_captions;
+             for (int col = 0; col < m_grid->cols_count(); col++)
+             {
+                 table_cell* cell = m_grid->cell(col, row);

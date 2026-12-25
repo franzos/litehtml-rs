@@ -1,0 +1,278 @@
+refresh_styles() only added the rules of the stylesheets again, so attributes such as `bgcolor`,
+`width` or `<font color>` were gone after the first hover or media change. They belong between the
+default stylesheet and that of the page.
+
+diff --git a/include/litehtml/el_div.h b/include/litehtml/el_div.h
+index a2d031a..8c572c7 100644
+--- a/include/litehtml/el_div.h
++++ b/include/litehtml/el_div.h
+@@ -10,7 +10,7 @@
+ 	public:
+ 		explicit el_div(const std::shared_ptr<litehtml::document>& doc);
+ 
+-		void parse_attributes() override;
++		void add_attribute_styles() override;
+ 	};
+ }
+ 
+diff --git a/include/litehtml/el_font.h b/include/litehtml/el_font.h
+index ccb8945..dd514a7 100644
+--- a/include/litehtml/el_font.h
++++ b/include/litehtml/el_font.h
+@@ -10,7 +10,7 @@
+ 	public:
+ 		explicit el_font(const std::shared_ptr<litehtml::document>& doc);
+ 
+-		void parse_attributes() override;
++		void add_attribute_styles() override;
+ 	};
+ }
+ 
+diff --git a/include/litehtml/el_image.h b/include/litehtml/el_image.h
+index db9b45a..d908b45 100644
+--- a/include/litehtml/el_image.h
++++ b/include/litehtml/el_image.h
+@@ -16,6 +16,7 @@
+ 
+ 		bool	is_replaced() const override;
+ 		void	parse_attributes() override;
++		void	add_attribute_styles() override;
+ 		void	compute_styles(bool recursive = true) override;
+ 		void	draw(uint_ptr hdc, pixel_t x, pixel_t y, const position *clip, const std::shared_ptr<render_item> &ri) override;
+ 		void	get_content_size(size& sz, pixel_t max_width) override;
+diff --git a/include/litehtml/el_para.h b/include/litehtml/el_para.h
+index 32ad537..7de2084 100644
+--- a/include/litehtml/el_para.h
++++ b/include/litehtml/el_para.h
+@@ -10,7 +10,7 @@
+ 	public:
+ 		explicit el_para(const std::shared_ptr<litehtml::document>& doc);
+ 
+-		void parse_attributes() override;
++		void add_attribute_styles() override;
+ 
+ 	};
+ }
+diff --git a/include/litehtml/el_table.h b/include/litehtml/el_table.h
+index bc61df1..eb443e6 100644
+--- a/include/litehtml/el_table.h
++++ b/include/litehtml/el_table.h
+@@ -11,7 +11,7 @@
+ 		explicit el_table(const std::shared_ptr<litehtml::document>& doc);
+ 
+ 		bool appendChild(const litehtml::element::ptr& el) override;
+-		void parse_attributes() override;
++		void add_attribute_styles() override;
+ 	};
+ }
+ 
+diff --git a/include/litehtml/el_td.h b/include/litehtml/el_td.h
+index 03d21c1..69ee41a 100644
+--- a/include/litehtml/el_td.h
++++ b/include/litehtml/el_td.h
+@@ -10,7 +10,7 @@
+ 	public:
+ 		explicit el_td(const std::shared_ptr<litehtml::document>& doc);
+ 
+-		void parse_attributes() override;
++		void add_attribute_styles() override;
+ 	};
+ }
+ 
+diff --git a/include/litehtml/el_tr.h b/include/litehtml/el_tr.h
+index 49c0b9a..cd54882 100644
+--- a/include/litehtml/el_tr.h
++++ b/include/litehtml/el_tr.h
+@@ -10,7 +10,7 @@
+ 	public:
+ 		explicit el_tr(const std::shared_ptr<litehtml::document>& doc);
+ 
+-		void parse_attributes() override;
++		void add_attribute_styles() override;
+ 	};
+ }
+ 
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 498d2ed..6e30ed5 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -30,6 +30,7 @@
+ 		vector<string_id>		m_pseudo_classes;
+ 		int						m_var_units = 0; // taken from document::style_units()
+ 		int						m_rule_units = 0; // the same for m_used_styles
++		size_t					m_default_rules = 0; // m_used_styles below the attributes
+ 
+ 		void			select_all(const css_selector& selector, elements_list& res) override;
+ 		void			return_style_units(int& units);
+@@ -99,6 +100,8 @@
+ 		element::ptr		find_sibling(const element::ptr& el, const css_selector& selector, bool apply_pseudo = true, bool* is_pseudo = nullptr) override;
+ 		void				get_text(string& text) const override;
+ 		void				parse_attributes() override;
++		// Adds the attributes that work like styles, such as bgcolor.
++		virtual void		add_attribute_styles() {}
+ 
+ 		void				get_content_size(size& sz, pixel_t max_width) override;
+ 		void				add_style(const style& style) override;
+diff --git a/src/el_div.cpp b/src/el_div.cpp
+index a23681c..599f5e0 100644
+--- a/src/el_div.cpp
++++ b/src/el_div.cpp
+@@ -7,12 +7,11 @@
+ 
+ }
+ 
+-void litehtml::el_div::parse_attributes()
++void litehtml::el_div::add_attribute_styles()
+ {
+ 	const char* str = get_attr("align");
+ 	if(str)
+ 	{
+ 		m_style.add_property(_text_align_, str);
+ 	}
+-	html_tag::parse_attributes();
+ }
+diff --git a/src/el_font.cpp b/src/el_font.cpp
+index e8e1f7e..fbb45f6 100644
+--- a/src/el_font.cpp
++++ b/src/el_font.cpp
+@@ -7,7 +7,7 @@
+ 
+ }
+ 
+-void litehtml::el_font::parse_attributes()
++void litehtml::el_font::add_attribute_styles()
+ {
+ 	const char* str = get_attr("color");
+ 	if(str)
+@@ -52,6 +52,4 @@
+ 			}
+ 		}
+ 	}
+-
+-	html_tag::parse_attributes();
+ }
+diff --git a/src/el_image.cpp b/src/el_image.cpp
+index 799edfd..9d8c19e 100644
+--- a/src/el_image.cpp
++++ b/src/el_image.cpp
+@@ -20,7 +20,11 @@
+ void litehtml::el_image::parse_attributes()
+ {
+ 	m_src = get_attr("src", "");
++	html_tag::parse_attributes();
++}
+ 
++void litehtml::el_image::add_attribute_styles()
++{
+ 	// https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images:the-img-element-5
+ 	const char* str = get_attr("width");
+ 	if (str)
+diff --git a/src/el_para.cpp b/src/el_para.cpp
+index 0362be9..968efbf 100644
+--- a/src/el_para.cpp
++++ b/src/el_para.cpp
+@@ -5,13 +5,11 @@
+ {
+ }
+ 
+-void litehtml::el_para::parse_attributes()
++void litehtml::el_para::add_attribute_styles()
+ {
+ 	const char* str = get_attr("align");
+ 	if(str)
+ 	{
+ 		m_style.add_property(_text_align_, str);
+ 	}
+-
+-	html_tag::parse_attributes();
+ }
+diff --git a/src/el_table.cpp b/src/el_table.cpp
+index c3ce2a9..fa171f7 100644
+--- a/src/el_table.cpp
++++ b/src/el_table.cpp
+@@ -19,7 +19,7 @@
+ 		return false;
+ 	}
+ 
+-	void el_table::parse_attributes()
++	void el_table::add_attribute_styles()
+ 	{
+ 		// https://html.spec.whatwg.org/multipage/rendering.html#tables-2:attr-table-width
+ 		const char* str = get_attr("width");
+@@ -40,8 +40,6 @@
+ 		// https://html.spec.whatwg.org/multipage/rendering.html#tables-2:attr-background
+ 		str = get_attr("bgcolor");
+ 		if(str) { m_style.add_property(_background_color_, str, "", false, get_document()->container()); }
+-
+-		html_tag::parse_attributes();
+ 	}
+ 
+ } // namespace litehtml
+diff --git a/src/el_td.cpp b/src/el_td.cpp
+index f665c7c..c3827de 100644
+--- a/src/el_td.cpp
++++ b/src/el_td.cpp
+@@ -8,7 +8,7 @@
+ {
+ }
+ 
+-void el_td::parse_attributes()
++void el_td::add_attribute_styles()
+ {
+ 	// https://html.spec.whatwg.org/multipage/rendering.html#tables-2:attr-tdth-width
+ 	const char* str = get_attr("width");
+@@ -47,8 +47,6 @@
+ 	{
+ 		m_style.add_property(_vertical_align_, str);
+ 	}
+-
+-	html_tag::parse_attributes();
+ }
+ 
+ } // namespace litehtml
+\ No newline at end of file
+diff --git a/src/el_tr.cpp b/src/el_tr.cpp
+index 78c53f4..21c1f44 100644
+--- a/src/el_tr.cpp
++++ b/src/el_tr.cpp
+@@ -6,7 +6,7 @@
+ {
+ }
+ 
+-void litehtml::el_tr::parse_attributes()
++void litehtml::el_tr::add_attribute_styles()
+ {
+ 	// https://html.spec.whatwg.org/multipage/rendering.html#tables-2:attr-tr-height
+ 	const char* str = get_attr("height");
+@@ -28,5 +28,4 @@
+ 	{
+ 		m_style.add_property(_background_color_, str, "", false, get_document()->container());
+ 	}
+-	html_tag::parse_attributes();
+ }
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index ffa0302..7efa24b 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -914,6 +914,8 @@
+ 
+ void litehtml::html_tag::parse_attributes()
+ {
++	m_default_rules = m_used_styles.size();
++	add_attribute_styles();
+ 	for(auto& el : m_children)
+ 	{
+ 		el->parse_attributes();
+@@ -1707,8 +1709,11 @@
+ 	m_style.clear();
+ 	return_style_units(m_var_units);
+ 
+-	for (size_t i = 0; i < m_used_styles.size(); i++)
++	for (size_t i = 0; i <= m_used_styles.size(); i++)
+ 	{
++		if(i == m_default_rules) add_attribute_styles();
++		if(i == m_used_styles.size()) break;
++
+ 		const auto& usel = m_used_styles[i];
+ 		const int apply = matches[i];
+ 		usel->m_used = false;

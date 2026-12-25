@@ -1,6 +1,6 @@
 [package]
 name = "litehtml"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -23,7 +23,7 @@ html = ["encoding_rs", "base64"]
 email = ["html"]
 
 [dependencies]
-litehtml-sys = { path = "../litehtml-sys", version = "0.2.6", default-features = false }
+litehtml-sys = { path = "../litehtml-sys", version = "0.2.7", default-features = false }
 log = "0.4"
 tiny-skia = { version = "0.12", optional = true }
 cosmic-text = { version = "0.19", optional = true }

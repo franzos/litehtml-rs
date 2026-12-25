@@ -899,5 +899,24 @@ unsafe extern "C" {
     pub fn lh_document_on_mouse_leave(doc: *mut lh_document_t) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn lh_document_on_scroll(
+        doc: *mut lh_document_t,
+        dx: f32,
+        dy: f32,
+        x: f32,
+        y: f32,
+        client_x: f32,
+        client_y: f32,
+        moved: *mut lh_point_t,
+    );
+}
+unsafe extern "C" {
+    pub fn lh_document_get_redraw_boxes(
+        doc: *const lh_document_t,
+        cb: lh_inline_box_callback,
+        ctx: *mut ::std::os::raw::c_void,
+    );
+}
+unsafe extern "C" {
     pub fn lh_document_media_changed(doc: *mut lh_document_t) -> ::std::os::raw::c_int;
 }
