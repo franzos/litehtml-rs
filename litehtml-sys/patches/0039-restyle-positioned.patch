@@ -1,0 +1,133 @@
+Only render() collected the positioned elements, so one that got `position: relative` or another
+stacking context by a hover or press wasn't drawn or hit until the next layout.
+Content with a z-index in positioned table parts wasn't drawn at all.
+The limit for z-index values keeps the lowest ones, because the lists have another order after a
+layout than after a hover.
+
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index e9600b2..da4ec58 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -127,6 +127,7 @@ namespace litehtml
+ 			const string&        user_styles = "");
+ 
+ 	private:
++		bool update_styles(position::vector& redraw_boxes);
+ 		uint_ptr	add_font(const font_description& descr, font_metrics* fm);
+ 
+ 		GumboOutput* parse_html(estring str);
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index b09fd05..2a9c14f 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -475,6 +475,7 @@ namespace litehtml
+         void render_positioned(render_type rt = render_all);
+ 		// returns element offset related to the containing block
+ 		std::tuple<pixel_t, pixel_t> element_static_offset(const std::shared_ptr<litehtml::render_item> &el);
++        void add_layers(std::map<int, bool>& z_indexes) const;
+         void add_positioned(const std::shared_ptr<litehtml::render_item> &el);
+         void get_redraw_box(litehtml::position& pos, pixel_t x = 0, pixel_t y = 0);
+         void calc_document_size( litehtml::size& sz, pixel_t x = 0, pixel_t y = 0 );
+diff --git a/src/document.cpp b/src/document.cpp
+index bf5af8e..c837f0e 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -638,6 +638,14 @@ void document::add_stylesheet( const char* str, const char* baseurl, const char*
+ 	}
+ }
+ 
++bool document::update_styles(position::vector& redraw_boxes)
++{
++	if(!m_root->find_styles_changes(redraw_boxes)) return false;
++	// Drawing and hit tests skip positioned elements that aren't in these lists.
++	m_root_render->fetch_positioned();
++	return true;
++}
++
+ bool document::on_mouse_over( pixel_t x, pixel_t y, pixel_t client_x, pixel_t client_y, position::vector& redraw_boxes )
+ {
+ 	if(!m_root || !m_root_render)
+@@ -678,7 +686,7 @@ bool document::on_mouse_over( pixel_t x, pixel_t y, pixel_t client_x, pixel_t cl
+ 	if(state_was_changed)
+ 	{
+ 		m_container->on_mouse_event(m_over_element, mouse_event_enter);
+-		return m_root->find_styles_changes(redraw_boxes);
++		return update_styles(redraw_boxes);
+ 	}
+ 	return false;
+ }
+@@ -752,7 +760,7 @@ bool document::on_mouse_leave( position::vector& redraw_boxes )
+ 		if(el->on_mouse_leave())
+ 		{
+ 			m_container->on_mouse_event(el, mouse_event_leave);
+-			return m_root->find_styles_changes(redraw_boxes);
++			return update_styles(redraw_boxes);
+ 		}
+ 	}
+ 	return false;
+@@ -806,7 +814,7 @@ bool document::on_lbutton_down( pixel_t x, pixel_t y, pixel_t client_x, pixel_t
+ 	if(state_was_changed)
+ 	{
+ 		m_container->on_mouse_event(m_over_element, mouse_event_enter);
+-		return m_root->find_styles_changes(redraw_boxes);
++		return update_styles(redraw_boxes);
+ 	}
+ 
+ 	return false;
+@@ -822,7 +830,7 @@ bool document::on_lbutton_up( pixel_t /*x*/, pixel_t /*y*/, pixel_t /*client_x*/
+ 	{
+ 		if(m_over_element->on_lbutton_up(m_active_element == m_over_element))
+ 		{
+-			return m_root->find_styles_changes(redraw_boxes);
++			return update_styles(redraw_boxes);
+ 		}
+ 	}
+ 	return false;
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index ba48a2a..192a02e 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -782,6 +782,21 @@ void litehtml::render_item::calc_document_size(litehtml::size& sz, pixel_t x /*=
+ // Every z-index in use takes a pass over all elements.
+ static const size_t max_layers = 500;
+ 
++void litehtml::render_item::add_layers(std::map<int, bool>& z_indexes) const
++{
++	for(const auto& el : m_positioned)
++	{
++		z_indexes[el->css().get_z_index()];
++		if(z_indexes.size() > max_layers) z_indexes.erase(std::prev(z_indexes.end()));
++		// Tables draw their parts without a stacking context.
++		if(is_one_of(el->css().get_display(), display_table_cell, display_table_row, display_table_row_group,
++					 display_table_header_group, display_table_footer_group, display_table_caption))
++		{
++			el->add_layers(z_indexes);
++		}
++	}
++}
++
+ void litehtml::render_item::draw_stacking_context( uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, bool with_positioned )
+ {
+     if(!is_visible()) return;
+@@ -789,11 +804,7 @@ void litehtml::render_item::draw_stacking_context( uint_ptr hdc, pixel_t x, pixe
+     std::map<int, bool> z_indexes;
+     if(with_positioned)
+     {
+-        for(const auto& idx : m_positioned)
+-        {
+-            z_indexes[idx->src_el()->css().get_z_index()];
+-            if(z_indexes.size() == max_layers) break;
+-        }
++        add_layers(z_indexes);
+ 
+         for(const auto& idx : z_indexes)
+         {
+@@ -1107,7 +1118,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(p
+     for(const auto& i : m_positioned)
+     {
+         z_indexes[i->src_el()->css().get_z_index()];
+-        if(z_indexes.size() == max_layers) break;
++        if(z_indexes.size() > max_layers) z_indexes.erase(std::prev(z_indexes.end()));
+     }
+ 
+     for(auto iter = z_indexes.rbegin(); iter != z_indexes.rend(); ++iter)

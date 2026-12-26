@@ -1,0 +1,189 @@
+refresh_styles() restyles all descendants, but only the boxes of the children were reported.
+Boxes inside of an ancestor's box are left out. The offset of the parent is passed on, because the
+walk to the root for every box is quadratic.
+Another `display` or `position` moves boxes without a layout, so they are reported twice.
+
+diff --git a/include/litehtml/element.h b/include/litehtml/element.h
+index a347e3f..bb77862 100644
+--- a/include/litehtml/element.h
++++ b/include/litehtml/element.h
+@@ -162,6 +162,7 @@ namespace litehtml
+ 		void						number_list_items();
+ 		virtual std::shared_ptr<render_item> create_render_item(const std::shared_ptr<render_item>& parent_ri);
+ 		bool requires_styles_update();
++		void fetch_redraw_boxes(position::vector& redraw_boxes, position covered, const render_item* known, position known_origin) const;
+ 		void add_render(const std::shared_ptr<render_item>& ri);
+ 		void clear_renders();
+ 		bool find_styles_changes( position::vector& redraw_boxes);
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index 2a9c14f..26d7407 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -498,9 +498,10 @@ namespace litehtml
+          * Returns the boxes of rendering element. All coordinates are absolute
+          *
+          * @param redraw_boxes [out] resulting rendering boxes
+-         * @return
++         * @param known an item above this one, whose children have the origin known_origin
++         * @return the origin of the children
+          */
+-        void get_rendering_boxes( position::vector& redraw_boxes) const;
++        position get_rendering_boxes(position::vector& redraw_boxes, const render_item* known = nullptr, const position& known_origin = {}) const;
+ 	};
+ }
+ 
+diff --git a/src/element.cpp b/src/element.cpp
+index b7db61d..76c8229 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -253,6 +253,48 @@ static void add_redraw_box(position::vector& redraw_boxes, const position& box)
+ 	last.height = bottom - last.y;
+ }
+ 
++// `covered` is a box of an element around this one that is already in the list.
++void element::fetch_redraw_boxes(position::vector& redraw_boxes, position covered, const render_item* known, position known_origin) const
++{
++	std::shared_ptr<render_item> last;
++	position last_origin;
++	for(const auto& weak_ri : m_renders)
++	{
++		auto ri = weak_ri.lock();
++		if(!ri) continue;
++
++		position::vector boxes;
++		last_origin = ri->get_rendering_boxes(boxes, known, known_origin);
++		last = ri;
++		for(const auto& box : boxes)
++		{
++			if(box.x >= covered.x && box.y >= covered.y && box.right() <= covered.right() && box.bottom() <= covered.bottom()) continue;
++			add_redraw_box(redraw_boxes, box);
++			covered = box;
++		}
++	}
++	if(last)
++	{
++		known = last.get();
++		known_origin = last_origin;
++	}
++	for(const auto& el : m_children)
++	{
++		el->fetch_redraw_boxes(redraw_boxes, covered, known, known_origin);
++	}
++}
++
++// Without a layout, only these two change where an element is drawn.
++static void fetch_placing(const element& el, std::vector<int>& placing)
++{
++	placing.push_back(el.css().get_display());
++	placing.push_back(el.css().get_position());
++	for(const auto& child : el.children())
++	{
++		fetch_placing(*child, placing);
++	}
++}
++
+ bool element::find_styles_changes( position::vector& redraw_boxes)
+ {
+ 	if(css().get_display() == display_inline_text)
+@@ -265,30 +307,13 @@ bool element::find_styles_changes( position::vector& redraw_boxes)
+ 
+ 	if(requires_styles_update())
+ 	{
+-		auto fetch_boxes = [&](const std::shared_ptr<element>& el)
+-			{
+-				for(const auto& weak_ri : el->m_renders)
+-				{
+-					auto ri = weak_ri.lock();
+-					if(ri)
+-					{
+-						position::vector boxes;
+-						ri->get_rendering_boxes(boxes);
+-						for (auto &box: boxes)
+-						{
+-							add_redraw_box(redraw_boxes, box);
+-						}
+-					}
+-				}
+-			};
+-		fetch_boxes(shared_from_this());
+-		for (auto& el : m_children)
+-		{
+-			fetch_boxes(el);
+-		}
+-
++		std::vector<int> before, after;
++		fetch_placing(*this, before);
++		fetch_redraw_boxes(redraw_boxes, {}, nullptr, {});
+ 		refresh_styles();
+ 		compute_styles();
++		fetch_placing(*this, after);
++		if(before != after) fetch_redraw_boxes(redraw_boxes, {}, nullptr, {});
+ 		ret = true;
+ 	}
+ 	for (auto& el : m_children)
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 192a02e..15e87f8 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -1205,7 +1205,7 @@ bool litehtml::render_item::is_point_inside( pixel_t x, pixel_t y ) const
+     return false;
+ }
+ 
+-void litehtml::render_item::get_rendering_boxes( position::vector& redraw_boxes) const
++litehtml::position litehtml::render_item::get_rendering_boxes(position::vector& redraw_boxes, const render_item* known, const position& known_origin) const
+ {
+     if(src_el()->css().get_display() == display_inline || src_el()->css().get_display() == display_table_row)
+     {
+@@ -1222,14 +1222,20 @@ void litehtml::render_item::get_rendering_boxes( position::vector& redraw_boxes)
+         redraw_boxes.push_back(pos);
+     }
+ 
++	pixel_t	 add_x	= 0;
++	pixel_t	 add_y	= 0;
+     if(src_el()->css().get_position() != element_position_fixed)
+     {
+ 		auto cur_el = parent();
+-		pixel_t	 add_x	= 0;
+-		pixel_t	 add_y	= 0;
+ 
+         while(cur_el)
+ 		{
++			if(cur_el.get() == known)
++			{
++				add_x += known_origin.x;
++				add_y += known_origin.y;
++				break;
++			}
+ 			if(cur_el->css().get_position() == element_position_fixed)
+ 			{
+ 				position view_port;
+@@ -1242,21 +1248,19 @@ void litehtml::render_item::get_rendering_boxes( position::vector& redraw_boxes)
+             add_y += cur_el->m_pos.y - cur_el->get_scroll_top();
+             cur_el = cur_el->parent();
+         }
+-		for(auto& box : redraw_boxes)
+-		{
+-			box.x += add_x;
+-			box.y += add_y;
+-		}
+ 	} else
+ 	{
+ 		position view_port;
+ 		src_el()->get_document()->container()->get_viewport(view_port);
+-		for(auto& box : redraw_boxes)
+-		{
+-			box.x += view_port.left();
+-			box.y += view_port.top();
+-		}
++		add_x = view_port.left();
++		add_y = view_port.top();
++	}
++	for(auto& box : redraw_boxes)
++	{
++		box.x += add_x;
++		box.y += add_y;
+ 	}
++	return {add_x + m_pos.x - get_scroll_left(), add_y + m_pos.y - get_scroll_top(), 0, 0};
+ }
+ 
+ void litehtml::render_item::dump(litehtml::dumper& cout)

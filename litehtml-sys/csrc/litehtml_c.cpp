@@ -1597,6 +1597,62 @@ void lh_element_get_placement(lh_element_t* el, lh_position_t* pos)
     }
 }
 
+int lh_element_get_clip(lh_element_t* el, lh_position_t* pos)
+{
+    try {
+        if (!el || !pos) return 0;
+        auto* elem = reinterpret_cast<litehtml::element*>(el);
+        auto item_of = [](litehtml::element& e) {
+            std::shared_ptr<litehtml::render_item> item;
+            e.run_on_renderers([&item](const std::shared_ptr<litehtml::render_item>& ri) {
+                item = ri;
+                return false;
+            });
+            return item;
+        };
+        bool clips = false;
+        litehtml::position clip;
+
+        const auto display = elem->css().get_display();
+        const bool own = display == litehtml::display_block || display == litehtml::display_inline_block ||
+                         display == litehtml::display_flex || display == litehtml::display_inline_flex ||
+                         display == litehtml::display_list_item || display == litehtml::display_table_cell ||
+                         display == litehtml::display_table_caption;
+        if (own && elem->css().get_overflow() > litehtml::overflow_visible) {
+            if (auto item = item_of(*elem)) {
+                clip = item->get_placement();
+                clips = true;
+            }
+        }
+
+        auto table = elem->parent();
+        if (table && display != litehtml::display_table_caption &&
+            (table->css().get_display() == litehtml::display_table ||
+             table->css().get_display() == litehtml::display_inline_table) &&
+            table->css().get_overflow() == litehtml::overflow_hidden &&
+            table->css().get_border_collapse() == litehtml::border_collapse_separate) {
+            if (auto item = item_of(*table)) {
+                litehtml::position rows = item->get_placement();
+                rows.y += item->get_draw_vertical_offset();
+                rows.height -= item->get_draw_vertical_offset();
+                for (const auto& child : item->children()) {
+                    if (child->css().get_display() == litehtml::display_table_caption &&
+                        child->css().get_caption_side() == litehtml::caption_side_bottom) {
+                        rows.height -= child->height();
+                    }
+                }
+                rows += item->get_paddings();
+                clip = clips ? clip.intersect(rows) : rows;
+                clips = true;
+            }
+        }
+        if (clips) *pos = to_c(clip);
+        return clips ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
 void lh_element_get_text(lh_element_t* el,
                          void (*cb)(void* ctx, const char* text),
                          void* ctx)

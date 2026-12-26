@@ -791,6 +791,12 @@ unsafe extern "C" {
     pub fn lh_element_get_placement(el: *mut lh_element_t, pos: *mut lh_position_t);
 }
 unsafe extern "C" {
+    pub fn lh_element_get_clip(
+        el: *mut lh_element_t,
+        pos: *mut lh_position_t,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn lh_element_get_text(
         el: *mut lh_element_t,
         cb: ::std::option::Option<

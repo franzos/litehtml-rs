@@ -1,0 +1,15 @@
+`position: relative` moves an inline element from where it is, and nothing reset that position, so
+every layout after the first moved it again.
+
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index b984b47..fd91fa9 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -56,6 +56,7 @@ litehtml::rendered_width litehtml::render_item_inline_context::_render_content(
+ 				case iterator_item_type_start_parent:
+ 					{
+ 						el->clear_inline_boxes();
++						el->pos().clear();
+ 						place_inline(std::make_unique<lbi_start>(el), self_size, fmt_ctx);
+ 					}
+ 					break;

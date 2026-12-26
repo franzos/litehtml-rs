@@ -2869,18 +2869,131 @@ mod tests {
     }
 
     #[test]
+    fn test_restyle_changes_the_stacking() {
+        let style =
+            "<style>body{margin:0}p,div,td{margin:0;padding:0}p{height:40px;background:lime}\
+                     i{display:block;height:20px;margin-top:-20px;background:red}";
+        let page = "<p></p><i></i>";
+        let nested = "<div><p></p></div><i></i>";
+        let layers: String = (0..600)
+            .map(|i| format!("<b style='position:relative;z-index:{}'></b>", 700 - i))
+            .collect();
+        let absolute = "<b style='position:absolute'></b>";
+        for (css, html, before, after) in [
+            ("p:hover{position:relative}", page, RED, GREEN),
+            ("p:active{position:relative;z-index:2}", page, RED, GREEN),
+            ("p:hover{position:absolute;width:100%}", page, RED, GREEN),
+            (
+                "p{position:relative}p:hover{position:static}",
+                page,
+                GREEN,
+                RED,
+            ),
+            (
+                "p,i{position:relative}p{z-index:1}p:hover{z-index:0}",
+                page,
+                GREEN,
+                RED,
+            ),
+            (
+                "p,i{position:relative;z-index:1}p{z-index:2}div:hover{position:relative}",
+                nested,
+                GREEN,
+                RED,
+            ),
+            (
+                "div{position:relative}div:hover{position:static}p{position:relative;z-index:2}",
+                nested,
+                GREEN,
+                GREEN,
+            ),
+            (
+                "p:hover{position:relative}",
+                "<table cellspacing=0><tr><td><p>x</p><i></i></table>",
+                RED,
+                GREEN,
+            ),
+            (
+                "p{position:relative;z-index:900}body:hover{color:red}",
+                &format!("<p></p><i></i>{layers}{absolute}"),
+                RED,
+                RED,
+            ),
+        ] {
+            let mut c = PixbufContainer::new(100, 100);
+            draw(&mut c, &format!("{style}{css}</style>{html}"), |_| ());
+            assert_eq!(pixel(&c, 1.0, 30.0), before, "{css}");
+
+            let mut c = PixbufContainer::new(100, 100);
+            let html = format!("{style}{css}</style>{html}");
+            let mut doc = crate::Document::from_html(&html, &mut c, None, None).unwrap();
+            let _ = doc.render(100.0);
+            assert!(doc.on_lbutton_down(1.0, 5.0, 1.0, 5.0), "{css}");
+            assert!(!doc.on_mouse_over(2.0, 5.0, 2.0, 5.0), "{css}");
+            doc.draw(DrawContext::default(), 0.0, 0.0, None);
+            drop(doc);
+            assert_eq!(pixel(&c, 1.0, 30.0), after, "{css}");
+        }
+    }
+
+    #[test]
+    fn test_layers_in_positioned_table_parts() {
+        let style = "<style>body{margin:0}td,caption{padding:0;background:red}\
+                     b{display:block;height:20px;position:relative;z-index:1;background:lime}\
+                     caption b{z-index:2}";
+        let body = "<table cellspacing=0 width=100><caption><b></b></caption>\
+                    <tbody><tr><td><b></b></table>";
+        let inner = body.replace("<b></b></table>", &format!("{body}</table>"));
+        for part in ["td", "tr", "tbody", "caption", "td,tr,caption"] {
+            for html in [body, &inner] {
+                for (rule, layer) in [("", 0), (":hover", 0), (":hover", 1), (":hover", -2)] {
+                    let part = part.replace(',', &format!("{rule},"));
+                    let css = format!("{part}{rule}{{position:relative;z-index:{layer}}}");
+                    let html = format!("{style}{css}</style>{html}");
+                    let mut c = PixbufContainer::new(100, 100);
+                    let mut doc = crate::Document::from_html(&html, &mut c, None, None).unwrap();
+                    let _ = doc.render(100.0);
+                    let height = doc.height();
+                    doc.on_mouse_over(5.0, height - 5.0, 5.0, height - 5.0);
+                    doc.on_mouse_over(5.0, 5.0, 5.0, 5.0);
+                    doc.on_mouse_over(5.0, height - 5.0, 5.0, height - 5.0);
+                    doc.draw(DrawContext::default(), 0.0, 0.0, None);
+                    drop(doc);
+                    for y in (5..height as u32).step_by(20) {
+                        assert_eq!(pixel(&c, 50.0, y as f32), GREEN, "{y} {css}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_redraw_boxes_cover_all_changes() {
         let pane = "<div style='width:80px;height:50px;overflow:auto;border:3px solid;padding:5px'>\
                     <p>one<p>two<p style='position:relative;left:9px'>three\
                     <i style='float:left'>four</i><i style='position:fixed;left:200px'>five</i></div>";
         let link = "<div>one <a href=x>two <b>three</b></a></div>";
         let row = "<table><caption>x</caption><tr><td>one<td>two</table>";
+        let body = "<style>tbody:hover{color:red}</style>\
+                    <table><tr><td><a href=x>one</a><td>two</table>";
+        let display = |display: &str| {
+            format!(
+                "<style>b{{border:3px solid;padding:4px}}b:hover{{display:{display}}}</style>\
+                 <br><div>one <b>two</b></div>"
+            )
+        };
+        let menu = "<style>i{visibility:hidden}b:hover i{visibility:visible}</style>\
+                    <b>one<i><s><u style='position:absolute;left:99px'>two</u></s></i></b>";
         let style = "<style>p{margin:3px;background:lime}a:hover,tr:hover{background:red}</style>";
         for (html, dy, x, y) in [
             (pane, 7.0, 20.0, 20.0),
             (pane, 100.0, 20.0, 20.0),
             (link, 0.0, 40.0, 8.0),
             (row, 0.0, 9.0, 35.0),
+            (body, 0.0, 9.0, 12.0),
+            (menu, 0.0, 9.0, 8.0),
+            (&display("inline-block"), 0.0, 45.0, 28.0),
+            (&display("block;position:fixed;top:0"), 0.0, 45.0, 28.0),
         ] {
             for scale in [1.0, 1.25, 2.0] {
                 let html = format!("<body style='margin:0'>{style}{html}");

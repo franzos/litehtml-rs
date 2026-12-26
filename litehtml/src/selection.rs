@@ -24,6 +24,7 @@
 //! ```
 
 use crate::{Document, Element, FontHandle, Position};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 
@@ -158,8 +159,64 @@ impl<'doc> Selection<'doc> {
         }
         if let Some(endpoint) = hit_test_char(doc, measure_text, x, y, client_x, client_y) {
             self.end = Some(endpoint);
-            self.recompute_rectangles(measure_text);
+            self.recompute_rectangles(doc, measure_text);
         }
+    }
+
+    /// Recompute the highlight rectangles for the current state of `doc`.
+    ///
+    /// Call it after [`Document::on_scroll`] and [`Document::render`], which move the text but
+    /// not the [`rectangles`](Self::rectangles). Both need `&mut Document`, so this works with a
+    /// selection from [`Selection::new`], not with one from
+    /// [`for_document`](Self::for_document). It keeps the selected text and does nothing without
+    /// a selection.
+    ///
+    /// After [`Document::media_changed`], call `render` first. A selection that starts or ends in
+    /// `::before` or `::after` content can be gone then. A new document needs a new selection,
+    /// there are no rectangles if this one belongs to another.
+    pub fn recompute_rectangles(&mut self, doc: &Document<'_>, measure_text: &MeasureTextFn<'_>) {
+        let mut rectangles = std::mem::take(&mut self.rectangles);
+        rectangles.clear();
+
+        let (Some(start), Some(end)) = (&self.start, &self.end) else {
+            return;
+        };
+        // Only the elements of `doc` are sure to outlive the calls of `measure_text`.
+        if !is_part_of(start.element.get(), doc) {
+            return;
+        }
+
+        let cached = self
+            .order_cache
+            .as_ref()
+            .is_some_and(|c| c.a == start.element && c.b == end.element);
+        if !cached && start.element != end.element {
+            self.order_cache = Some(OrderCache {
+                a: start.element.clone(),
+                b: end.element.clone(),
+                a_before_b: text_leaves(&start.element.get(), &end.element.get()).is_some(),
+            });
+        }
+
+        if let Some((first, second, leaves)) = self.selected_leaves() {
+            let mut clips = HashMap::new();
+            for leaf in &leaves {
+                let from = if leaf.as_ptr() == first.element.ptr {
+                    first.char_index
+                } else {
+                    0
+                };
+                let to = if leaf.as_ptr() == second.element.ptr {
+                    second.char_index
+                } else {
+                    usize::MAX
+                };
+                if let Some(rect) = text_rect(leaf, measure_text, from, to) {
+                    rectangles.extend(visible_part(rect, leaf, &mut clips));
+                }
+            }
+        }
+        self.rectangles = rectangles;
     }
 
     /// Clear the selection.
@@ -199,7 +256,11 @@ impl<'doc> Selection<'doc> {
         Some(result)
     }
 
-    /// Highlight rectangles for the current selection.
+    /// Highlight rectangles for the current selection, cut to the part that elements with
+    /// `overflow` show. Text that is scrolled out of view has none.
+    ///
+    /// [`extend_to`](Self::extend_to) and [`recompute_rectangles`](Self::recompute_rectangles)
+    /// update them.
     ///
     /// Empty if the element the selection starts or ends in is no longer part
     /// of the document.
@@ -228,45 +289,6 @@ impl<'doc> Selection<'doc> {
         };
         let leaves = text_leaves(&first.element.get(), &second.element.get())?;
         Some((first, second, leaves))
-    }
-
-    /// Recompute highlight rectangles based on current start/end.
-    fn recompute_rectangles(&mut self, measure_text: &MeasureTextFn<'_>) {
-        let mut rectangles = std::mem::take(&mut self.rectangles);
-        rectangles.clear();
-
-        let (Some(start), Some(end)) = (&self.start, &self.end) else {
-            return;
-        };
-
-        let cached = self
-            .order_cache
-            .as_ref()
-            .is_some_and(|c| c.a == start.element && c.b == end.element);
-        if !cached && start.element != end.element {
-            self.order_cache = Some(OrderCache {
-                a: start.element.clone(),
-                b: end.element.clone(),
-                a_before_b: text_leaves(&start.element.get(), &end.element.get()).is_some(),
-            });
-        }
-
-        if let Some((first, second, leaves)) = self.selected_leaves() {
-            for leaf in &leaves {
-                let from = if leaf.as_ptr() == first.element.ptr {
-                    first.char_index
-                } else {
-                    0
-                };
-                let to = if leaf.as_ptr() == second.element.ptr {
-                    second.char_index
-                } else {
-                    usize::MAX
-                };
-                compute_text_rect(leaf, measure_text, from, to, &mut rectangles);
-            }
-        }
-        self.rectangles = rectangles;
     }
 }
 
@@ -378,6 +400,13 @@ fn find_char_at_x(
 // ---------------------------------------------------------------------------
 // Tree walking
 // ---------------------------------------------------------------------------
+
+fn is_part_of(mut el: Element<'_>, doc: &Document<'_>) -> bool {
+    while let Some(parent) = el.parent() {
+        el = parent;
+    }
+    doc.root().is_some_and(|root| root.as_ptr() == el.as_ptr())
+}
 
 /// Every text leaf from `first` to `last` in document order, both included.
 ///
@@ -494,21 +523,20 @@ fn closest_text_leaf<'a>(el: &Element<'a>, target_x: f32, target_y: f32) -> Opti
 /// Compute a highlight rectangle for a character range within a single text element.
 ///
 /// An element selected in full is highlighted at its placement, without measuring.
-fn compute_text_rect(
+fn text_rect(
     el: &Element<'_>,
     measure_text: &MeasureTextFn<'_>,
     from_char: usize,
     to_char: usize,
-    out: &mut Vec<Position>,
-) {
+) -> Option<Position> {
     let (lo, hi) = ordered_indices(from_char, to_char);
     if lo == hi {
-        return;
+        return None;
     }
 
     let text = el.get_text();
     if text.trim().is_empty() {
-        return;
+        return None;
     }
     let chars: Vec<char> = text.chars().collect();
     let lo = lo.min(chars.len());
@@ -516,8 +544,7 @@ fn compute_text_rect(
 
     let own_placement = el.placement();
     if lo == 0 && hi == chars.len() && own_placement.width > 0.0 {
-        out.push(own_placement);
-        return;
+        return Some(own_placement);
     }
 
     let font = font_for_text(el);
@@ -535,14 +562,58 @@ fn compute_text_rect(
         measure_text(&prefix, font)
     };
 
-    if end_px > start_px {
-        out.push(Position {
-            x: placement.x + start_px,
-            y: placement.y,
-            width: end_px - start_px,
-            height: placement.height,
-        });
+    (end_px > start_px).then_some(Position {
+        x: placement.x + start_px,
+        y: placement.y,
+        width: end_px - start_px,
+        height: placement.height,
+    })
+}
+
+/// Clips by the address of the element whose content they cut.
+type Clips = HashMap<*mut crate::sys::lh_element_t, Option<Position>>;
+
+/// Cuts `rect` to what the elements around `leaf` show of it. `None` if nothing is left.
+fn visible_part(rect: Position, leaf: &Element<'_>, clips: &mut Clips) -> Option<Position> {
+    match leaf.parent().and_then(|parent| clip_of(parent, clips)) {
+        Some(clip) => intersection(rect, clip),
+        None => Some(rect),
     }
+}
+
+/// The part of the page where content of `el` can show, `None` if nothing cuts it.
+fn clip_of(el: Element<'_>, clips: &mut Clips) -> Option<Position> {
+    let mut path = Vec::new();
+    let mut clip = None;
+    let mut next = Some(el);
+    while let Some(el) = next {
+        if let Some(known) = clips.get(&el.as_ptr()) {
+            clip = *known;
+            break;
+        }
+        next = el.parent();
+        path.push(el);
+    }
+    for el in path.iter().rev() {
+        clip = match (clip, el.clip()) {
+            (Some(a), Some(b)) => Some(intersection(a, b).unwrap_or_default()),
+            (a, b) => a.or(b),
+        };
+        clips.insert(el.as_ptr(), clip);
+    }
+    clip
+}
+
+fn intersection(a: Position, b: Position) -> Option<Position> {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    let width = (a.x + a.width).min(b.x + b.width) - x;
+    let height = (a.y + a.height).min(b.y + b.height) - y;
+    (width > 0.0 && height > 0.0).then_some(Position {
+        x,
+        y,
+        width,
+        height,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -577,18 +648,26 @@ mod tests {
     use super::*;
     use crate::{
         Color, DocumentContainer, DrawContext, FontDescription, FontHandle, FontMetrics,
-        MediaFeatures, MediaType, Position,
+        MediaFeatures, MediaType, Position, Size,
     };
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     /// Minimal container for testing — mirrors the TestContainer in lib.rs tests.
     /// Uses 8px per character for text width, 20px line height.
     struct TestContainer {
         next_font_id: usize,
+        image_height: Rc<Cell<f32>>,
+        media_width: Rc<Cell<f32>>,
     }
 
     impl TestContainer {
         fn new() -> Self {
-            Self { next_font_id: 1 }
+            Self {
+                next_font_id: 1,
+                image_height: Rc::default(),
+                media_width: Rc::new(Cell::new(800.0)),
+            }
         }
     }
 
@@ -616,6 +695,13 @@ mod tests {
             text.len() as f32 * 8.0
         }
 
+        fn get_image_size(&self, _src: &str, _baseurl: &str) -> Size {
+            Size {
+                width: 10.0,
+                height: self.image_height.get(),
+            }
+        }
+
         fn draw_text(
             &mut self,
             _hdc: DrawContext,
@@ -638,7 +724,7 @@ mod tests {
         fn get_media_features(&self) -> MediaFeatures {
             MediaFeatures {
                 media_type: MediaType::Screen,
-                width: 800.0,
+                width: self.media_width.get(),
                 height: 600.0,
                 device_width: 800.0,
                 device_height: 600.0,
@@ -1169,6 +1255,221 @@ mod tests {
         assert_eq!(sel.rectangles().len(), 5);
         assert_eq!(sel.rectangles()[1].x, 48.0);
         assert_eq!(sel.rectangles()[1].width, 48.0);
+    }
+
+    // -------------------------------------------------------------------
+    // Rectangles in elements with `overflow`
+    // -------------------------------------------------------------------
+
+    const PANE: &str = "<style>body,p{margin:0}.pane{height:60px;overflow:auto}</style>";
+    const LINES: &str = "l0<br>l1<br>l2<br>l3<br>l4<br>l5<br>l6<br>l7";
+
+    fn select(doc: &Document<'_>, from: (f32, f32), to: (f32, f32)) -> Selection<'static> {
+        let mut sel = Selection::new();
+        sel.start_at(doc, &measure_text, from.0, from.1, from.0, from.1);
+        sel.extend_to(doc, &measure_text, to.0, to.1, to.0, to.1);
+        sel
+    }
+
+    /// Top and height of each rectangle.
+    fn rows(sel: &Selection<'_>) -> Vec<(f32, f32)> {
+        sel.rectangles().iter().map(|r| (r.y, r.height)).collect()
+    }
+
+    fn scroll(doc: &mut Document<'_>, sel: &mut Selection<'_>, dy: f32, y: f32) {
+        assert_eq!(doc.on_scroll(0.0, dy, 1.0, y, 1.0, y).y, dy);
+        sel.recompute_rectangles(doc, &measure_text);
+    }
+
+    #[test]
+    fn test_rectangles_follow_a_scrolled_pane() {
+        let mut container = TestContainer::new();
+        let html =
+            format!("{PANE}<p>head</p><p>above</p><div class=pane>{LINES}</div><p>below</p>");
+        let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+        let _ = doc.render(800.0);
+
+        let mut sel = select(&doc, (1.0, 25.0), (15.0, 85.0));
+        let text = sel.selected_text();
+        let all = [(20.0, 20.0), (40.0, 20.0), (60.0, 20.0), (80.0, 20.0)];
+        assert_eq!(rows(&sel), all);
+        scroll(&mut doc, &mut sel, 30.0, 50.0);
+        assert_eq!(rows(&sel), [(20.0, 20.0), (40.0, 10.0), (50.0, 20.0)]);
+        scroll(&mut doc, &mut sel, 60.0, 50.0);
+        assert_eq!(rows(&sel), [(20.0, 20.0)]);
+        assert_eq!(sel.selected_text(), text);
+        scroll(&mut doc, &mut sel, -90.0, 50.0);
+        assert_eq!(rows(&sel), all);
+
+        let sel = select(&doc, (1.0, 25.0), (39.0, 105.0));
+        assert_eq!(
+            rows(&sel),
+            [&all[..], &[(100.0, 20.0)]].concat(),
+            "past the pane"
+        );
+        assert_eq!(sel.selected_text().unwrap(), "abovel0l1l2l3l4l5l6l7below");
+    }
+
+    #[test]
+    fn test_rectangles_in_nested_panes() {
+        let mut container = TestContainer::new();
+        let html = format!(
+            "{PANE}<div class=pane><div class=pane style='height:100px'>{LINES}</div>\
+             <p>end</p></div>"
+        );
+        let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+        let _ = doc.render(800.0);
+        let mut sel = select(&doc, (1.0, 5.0), (15.0, 45.0));
+        assert_eq!(rows(&sel), [(0.0, 20.0), (20.0, 20.0), (40.0, 20.0)]);
+        scroll(&mut doc, &mut sel, 30.0, 50.0);
+        assert_eq!(rows(&sel), [(0.0, 10.0), (10.0, 20.0)]);
+        scroll(&mut doc, &mut sel, 30.0, 50.0);
+        assert_eq!(rows(&sel), []);
+        scroll(&mut doc, &mut sel, -60.0, 50.0);
+        let mut sel = select(&doc, (15.0, 55.0), (1.0, 25.0));
+        assert_eq!(rows(&sel), [(20.0, 20.0), (40.0, 20.0)]);
+        assert_eq!(doc.on_scroll(0.0, 60.0, 1.0, 5.0, 1.0, 5.0).y, 60.0);
+        assert_eq!(doc.on_scroll(0.0, 20.0, 1.0, 5.0, 1.0, 5.0).y, 20.0);
+        sel.recompute_rectangles(&doc, &measure_text);
+        assert_eq!(rows(&sel), []);
+    }
+
+    #[test]
+    fn test_rectangles_are_cut_like_the_drawing() {
+        let relative = |text: &str| format!("<i style='position:relative;top:-10px'>{text}</i>");
+        let table = |style: &str, caption: &str, cell: &str| {
+            format!(
+                "<table cellspacing=0 style='{style}'>{caption}<tr><td style='padding:0'>\
+                 <div style='position:relative;top:-10px'>{cell}</div></table>"
+            )
+        };
+        let caption = format!("<caption>{}</caption>", relative("b"));
+        for (html, expected) in [
+            (
+                "<div class=pane style='padding:10px;border:5px solid;border-radius:9px'>\
+                 <p style='margin-top:-10px'>b</p></div>"
+                    .to_string(),
+                vec![(35.0, 10.0)],
+            ),
+            (
+                "<div class=pane><p style='position:absolute;top:70px'>b</p></div>".into(),
+                vec![(70.0, 10.0)],
+            ),
+            (
+                "<div class=pane><p style='position:fixed;top:10px'>b</p></div>".into(),
+                vec![(20.0, 10.0)],
+            ),
+            (
+                "<div class=pane><p style='position:fixed;top:300px'>b</p></div>".into(),
+                vec![],
+            ),
+            (
+                "<div class=pane style='overflow:visible;height:5px'>b</div>".into(),
+                vec![(20.0, 20.0)],
+            ),
+            (table("overflow:hidden", "", "b"), vec![(20.0, 10.0)]),
+            (table("overflow:auto", "", "b"), vec![(10.0, 20.0)]),
+            (
+                "<table cellspacing=0 style='overflow:hidden'><caption style='caption-side:bottom'>\
+                 b</caption><tr><td style='padding:0'><div style='position:relative;top:10px'>c\
+                 </div></table>"
+                    .into(),
+                vec![(40.0, 20.0), (30.0, 10.0)],
+            ),
+            (
+                table("overflow:hidden", &caption, "c"),
+                vec![(0.0, 20.0), (40.0, 10.0)],
+            ),
+        ] {
+            let mut container = TestContainer::new();
+            let html = format!("{PANE}<p>a</p>{html}<p style='padding-top:90px'>z</p>");
+            let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+            let _ = doc.render(800.0);
+            let bottom = doc.height() - 5.0;
+            let sel = select(&doc, (1.0, 5.0), (7.0, bottom));
+            let rows = rows(&sel);
+            assert_eq!(rows[0], (0.0, 20.0), "{html}");
+            assert_eq!(rows[1..rows.len() - 1], expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn test_rectangles_need_the_document_of_the_selection() {
+        let html = "<body style='margin:0'>one two three";
+        let (mut container, mut other_container) = (TestContainer::new(), TestContainer::new());
+        let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+        let _ = doc.render(800.0);
+        let mut other = Document::from_html(html, &mut other_container, None, None).unwrap();
+        let _ = other.render(800.0);
+        let sel = select(&doc, (9.0, 5.0), (80.0, 5.0));
+        assert_eq!(sel.rectangles().len(), 3);
+        let (start, end) = (sel.start.clone(), sel.end.clone());
+
+        // The measure function owns the document of the selection and drops it.
+        let doc = std::cell::RefCell::new(Some(doc));
+        let calls = Cell::new(0);
+        let measure = |text: &str, font: FontHandle| {
+            calls.set(calls.get() + 1);
+            doc.borrow_mut().take();
+            measure_text(text, font)
+        };
+        let mut sel = sel;
+        sel.recompute_rectangles(&other, &measure);
+        assert_eq!((sel.rectangles().len(), calls.get()), (0, 0));
+
+        let mut sel = Selection::new();
+        (sel.start, sel.end) = (start, end);
+        sel.extend_to(
+            &other,
+            &|text, font| measure_text(text, font),
+            80.0,
+            5.0,
+            80.0,
+            5.0,
+        );
+        assert!(sel.rectangles().is_empty());
+        assert_eq!(sel.selected_text(), None);
+        assert!(doc.borrow().is_some());
+    }
+
+    #[test]
+    fn test_rectangles_after_another_layout() {
+        let mut container = TestContainer::new();
+        let image_height = container.image_height.clone();
+        let media_width = container.media_width.clone();
+        let html = format!(
+            "{PANE}<style>i::after{{content:'after'}}@media (max-width:500px){{p{{color:red}}}}\
+             </style><img src=i style='display:block'><p>one two</p><div class=pane>{LINES}</div>\
+             <i></i>"
+        );
+        let mut doc = Document::from_html(&html, &mut container, None, None).unwrap();
+        let _ = doc.render(800.0);
+        let mut sel = select(&doc, (1.0, 5.0), (15.0, 25.0));
+        assert_eq!(rows(&sel), [(0.0, 20.0), (0.0, 20.0), (20.0, 20.0)]);
+
+        image_height.set(30.0);
+        let _ = doc.render(800.0);
+        scroll(&mut doc, &mut sel, 5.0, 60.0);
+        assert_eq!(rows(&sel), [(30.0, 20.0), (30.0, 20.0), (50.0, 15.0)]);
+        let _ = doc.render(40.0);
+        sel.recompute_rectangles(&doc, &measure_text);
+        assert_eq!(rows(&sel), [(30.0, 20.0), (50.0, 20.0), (70.0, 15.0)]);
+
+        let mut generated = select(&doc, (1.0, 35.0), (39.0, 135.0));
+        assert!(generated.selected_text().unwrap().ends_with("after"));
+        media_width.set(400.0);
+        assert!(doc.media_changed());
+        let _ = doc.render(800.0);
+        sel.recompute_rectangles(&doc, &measure_text);
+        assert_eq!(rows(&sel), [(30.0, 20.0), (30.0, 20.0), (50.0, 20.0)]);
+        generated.recompute_rectangles(&doc, &measure_text);
+        assert_eq!(generated.selected_text(), None);
+
+        let mut empty = Selection::new();
+        empty.recompute_rectangles(&doc, &measure_text);
+        empty.start_at(&doc, &measure_text, 1.0, 35.0, 1.0, 35.0);
+        empty.recompute_rectangles(&doc, &measure_text);
+        assert!(empty.rectangles().is_empty() && !empty.is_active());
     }
 
     // -------------------------------------------------------------------

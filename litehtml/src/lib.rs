@@ -2019,6 +2019,14 @@ impl<'a> Element<'a> {
         Position::from(pos)
     }
 
+    /// The box that this element's own `overflow` cuts its content to, or that of the table
+    /// around its rows.
+    pub(crate) fn clip(&self) -> Option<Position> {
+        let mut pos = sys::lh_position_t::default();
+        let clips = unsafe { sys::lh_element_get_clip(self.ptr, &mut pos) };
+        (clips != 0).then(|| pos.into())
+    }
+
     /// Recursive text content of this element and its children.
     pub fn get_text(&self) -> String {
         unsafe extern "C" fn text_callback(ctx: *mut c_void, text: *const c_char) {
@@ -2300,7 +2308,9 @@ impl<'a> Document<'a> {
     /// [`render`](Self::render) leaves the boxes as they are, although the content moves.
     ///
     /// - After a mouse event: the border boxes of all elements that got another style, and of
-    ///   their children. Inline elements have one box per line.
+    ///   their descendants. Inline elements have one box per line. Boxes inside the box of an
+    ///   element around them are left out. If `display` or `position` changes, there are boxes
+    ///   for before and after.
     /// - After `on_scroll`: the content box of each element that moved, one or two in total.
     ///
     /// The coordinates are those of a [`draw`](Self::draw) at `(0, 0)`. These are document
@@ -2315,8 +2325,7 @@ impl<'a> Document<'a> {
     ///
     /// `draw` rounds backgrounds to whole document pixels, so repaint 1 pixel more on every side.
     /// Some paint lies further out: list markers, glyphs that are wider than their
-    /// advance, the background of `<html>` or `<body>` past the element, and descendants below
-    /// the children that inherit the new style and stick out.
+    /// advance, and the background of `<html>` or `<body>` past the element.
     pub fn redraw_boxes(&self) -> Vec<Position> {
         let mut boxes: Vec<Position> = Vec::new();
         unsafe {
@@ -3014,6 +3023,36 @@ mod tests {
     }
 
     #[test]
+    fn test_repeated_renders_move_nothing() {
+        let html = "<style>body{margin:0}*{position:relative;top:-3px;left:5%}</style>\
+                    one <sup>two <b>three</b></sup> <a>four four four<br>five</a><p>six</p>\
+                    <div style='float:right'>seven <i>eight</i></div>\
+                    <div style='display:flex'><i>nine</i><div>ten</div></div>\
+                    <table><tr><td>eleven <i>twelve</i><td>thirteen</table>\
+                    <ul><li>fourteen <i>fifteen</i></ul><i style='display:inline-block'>sixteen</i>";
+        let places = |widths: &[f32]| {
+            let mut container = TestContainer::new();
+            let mut doc = Document::from_html(html, &mut container, None, None).unwrap();
+            for width in widths {
+                let _ = doc.render(*width);
+            }
+            let mut elements = vec![doc.root().unwrap()];
+            let mut places = vec![];
+            while let Some(element) = elements.pop() {
+                elements.extend((0..element.children_count()).filter_map(|i| element.child_at(i)));
+                if !element.get_text().trim().is_empty() {
+                    places.push((element.get_text(), element.placement()));
+                    places.extend(element.inline_boxes().into_iter().map(|b| ("".into(), b)));
+                }
+            }
+            places
+        };
+        let once = places(&[200.0]);
+        assert_eq!(places(&[200.0, 200.0, 200.0]), once);
+        assert_eq!(places(&[90.0, 800.0, 200.0]), once);
+    }
+
+    #[test]
     fn test_redraw_boxes_of_hovered_link() {
         let html = "<style>body{margin:0}a:hover{color:red}</style>\
                     <div style='height:20px;overflow:auto'><p style='margin:0 0 0 8px;height:60px'>\
@@ -3027,11 +3066,11 @@ mod tests {
         assert!(doc.redraw_boxes().is_empty());
         assert_eq!(doc.on_scroll(0.0, 20.0, 10.0, 10.0, 10.0, 10.0).y, 20.0);
         assert!(doc.on_mouse_over(10.0, 10.0, 10.0, 10.0));
-        assert!(doc.redraw_boxes().contains(&link));
+        assert_eq!(doc.redraw_boxes(), [link]);
         assert!(!doc.on_mouse_over(12.0, 10.0, 12.0, 10.0));
         assert!(doc.redraw_boxes().is_empty());
         assert!(doc.on_mouse_leave());
-        assert!(doc.redraw_boxes().contains(&link));
+        assert_eq!(doc.redraw_boxes(), [link]);
         assert!(!doc.on_mouse_leave());
         assert!(doc.redraw_boxes().is_empty());
     }

@@ -1,3 +1,19 @@
+## [0.2.9] - 2026-12-26
+
+### Added
+- `Selection::recompute_rectangles` updates the rectangles after `on_scroll` or another `render`
+
+### Changed
+- `Selection::rectangles` leaves out text that `overflow` hides
+- `Document::redraw_boxes` leaves out boxes inside the box of an element around them
+
+### Fixed
+- Elements that become positioned on hover or press disappeared until the next `render`
+- `Document::redraw_boxes` missed descendants below the children of a hovered element
+- `Document::redraw_boxes` missed the new place of elements whose `display` or `position` changes on hover
+- Content with a `z-index` in positioned table cells, rows and captions wasn't drawn
+- Inline elements with `position: relative` moved with every further `render`
+
 ## [0.2.8] - 2026-12-25
 
 ### Added

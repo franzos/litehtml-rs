@@ -365,6 +365,11 @@ float lh_element_get_font_size(lh_element_t* el);
 /* Get the element's absolute pixel bounding box after layout. */
 void lh_element_get_placement(lh_element_t* el, lh_position_t* pos);
 
+/* Get the box that `overflow` cuts the content of an element to, in document coordinates.
+   Clips of the elements around it aren't included, except that of a table, which cuts its rows.
+   Returns 0 if there is none. */
+int lh_element_get_clip(lh_element_t* el, lh_position_t* pos);
+
 /* Get the element's recursive text content via callback. */
 void lh_element_get_text(lh_element_t* el,
                          void (*cb)(void* ctx, const char* text),

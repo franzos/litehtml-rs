@@ -268,6 +268,8 @@ Then replace these rows of your image with `pixels()`. Whole rows, because list 
 
 A `Document` borrows its container, so this needs one that shares its `PixbufContainer`: a type with an `Rc<RefCell<PixbufContainer>>` that passes on every method of `DocumentContainer`.
 
+The `rectangles()` of a `Selection` don't move with the text. Call its `recompute_rectangles()` after `on_scroll()` and `render()`.
+
 The scroll offsets and hover styles belong to the `Document`. They survive another `render()`, but not a new `from_html()`. The layout doesn't change until the next `render()`.
 
 ### Pixel data
